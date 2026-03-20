@@ -7920,6 +7920,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                "\"1024x768,864x480x1-20\") to precompile your production "
                                "resolutions.")
         for modality, max_items in self.mm_budget.mm_limits.items():
+            # Skip audio warmup temporarily to unblock qwen omni multimodal models
+            if modality == 'audio':
+                continue
             if modality == 'image' and not is_image_warmup or modality == 'video' \
                 and not is_video_warmup:
                 continue
