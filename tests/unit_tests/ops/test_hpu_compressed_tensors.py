@@ -561,6 +561,63 @@ def test_wna16_rebias_uint4b8_to_int4(device):
     torch.testing.assert_close(packed, original)
 
 
+@pytest.mark.parametrize(
+    "gemm, wscale, expected",
+    [
+        (None, "0.00390625", None),  # FP8 path off: the graph compiler ignores the constant scale
+        ("0", "0.00390625", None),
+        ("1", None, None),  # per-expert weight scales
+        ("1", "0", None),  # w <= 0 turns the constant scale off in the graph compiler too
+        ("1", "0.00390625", 2.0**-8),
+        ("true", "0.25", 0.25),
+    ])
+def test_int4_moe_fp8_weight_scale_env(monkeypatch, gemm, wscale, expected):
+    """The load reads the W4A8 constant weight scale the way the graph compiler does."""
+    for name, value in (("PT_HPU_MOE_INT4_FP8_GEMM", gemm), ("PT_HPU_MOE_INT4_FP8_WSCALE", wscale)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    assert hpu_ext_ops.int4_moe_fp8_weight_scale() == expected
+
+
+def test_int4_moe_fp8_weight_scale_rejects_inexact_division(monkeypatch):
+    """Only a power of two divides the bf16 group scales exactly."""
+    monkeypatch.setenv("PT_HPU_MOE_INT4_FP8_GEMM", "1")
+    monkeypatch.setenv("PT_HPU_MOE_INT4_FP8_WSCALE", "0.003")
+    with pytest.raises(ValueError, match="power of two"):
+        hpu_ext_ops.int4_moe_fp8_weight_scale()
+
+
+@pytest.mark.parametrize("hw", ["gaudi3", "gaudi2"])
+def test_compressed_tensors_wna16_moe_method_native_int4_fp8_weight_scale(default_vllm_config: None, dist_init,
+                                                                          monkeypatch, hw):
+    """With the W4A8 constant weight scale set, the load divides the group scales by it, and only on Gaudi3."""
+    if not int4_moe_native_available():
+        pytest.skip("this Habana PyTorch bridge has no mixture_of_experts.int4_fused_weights")
+    monkeypatch.setattr(hpu_ct, "get_config", lambda: SimpleNamespace(wna16_native_int4_moe=True, hw=hw))
+    monkeypatch.setenv("PT_HPU_MOE_INT4_FP8_GEMM", "1")
+    monkeypatch.setenv("PT_HPU_MOE_INT4_FP8_WSCALE", "0.00390625")
+
+    oot_op = create_fused_moe(_wna16_moe_quant_config(actorder='weight')).to("hpu")
+    experts = oot_op.routed_experts
+    _load_moe_wna16_reference_weights(experts)
+    # process transposes the scales to [E, groups, out]; the division by 2^-8 is exact in bf16.
+    expected_w13 = experts.w13_weight_scale.data.transpose(1, 2) * 256
+    expected_w2 = experts.w2_weight_scale.data.transpose(1, 2) * 256
+    if hw != "gaudi3":
+        with pytest.raises(RuntimeError, match="Gaudi3 only"):
+            experts.quant_method.process_weights_after_loading(experts)
+        return
+    experts.quant_method.process_weights_after_loading(experts)
+
+    assert experts.moe_op.native_int4
+    torch.testing.assert_close(experts.w13_weight_scale.data, expected_w13, atol=0, rtol=0)
+    torch.testing.assert_close(experts.w2_weight_scale.data, expected_w2, atol=0, rtol=0)
+    # The per-expert views the op passes to the kernel see the divided scales too.
+    torch.testing.assert_close(experts.moe_op.w13_list[0].weight_scale, expected_w13[0], atol=0, rtol=0)
+
+
 def test_int4_moe_schema_miss_is_not_cached(monkeypatch):
     """A failed int4_fused_weights lookup is retried, so an early probe cannot disable the native path for good."""
     monkeypatch.setattr(hpu_ext_ops, "_CACHED_INT4_MOE_SCHEMA", None)
