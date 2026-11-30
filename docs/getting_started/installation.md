@@ -102,10 +102,10 @@ There are two ways to install vLLM Hardware Plugin for Intel Gaudi from source: 
   
     For more information about verification, see [System Verification and Final Tests](https://docs.habana.ai/en/latest/Installation_Guide/System_Verification_and_Final_Tests.html).
 
-2. Run the latest Docker image from the Intel Gaudi vault as in the following code sample. Make sure to provide your versions of vLLM Hardware Plugin for Intel Gaudi, operating system, and PyTorch. Ensure that these versions are supported, according to the [Support Matrix](https://docs.habana.ai/en/latest/Support_Matrix/Support_Matrix.html).
+2. Run the Intel Gaudi PyTorch Docker image from [Docker Hub](https://hub.docker.com/r/intel/gaudi-pytorch-installer/tags) as in the following code sample. Make sure to provide your versions of the Intel Gaudi software, operating system, and PyTorch. Ensure that these versions are supported, according to the [Support Matrix](https://docs.habana.ai/en/latest/Support_Matrix/Support_Matrix.html).
   
-        docker pull vault.habana.ai/gaudi-docker/{{ VERSION }}/ubuntu24.04/habanalabs/pytorch-upstream-installer-{{ PT_VERSION }}:latest
-        docker run -it --runtime=habana -e HABANA_VISIBLE_DEVICES=all -e OMPI_MCA_btl_vader_single_copy_mechanism=none --cap-add=sys_nice --net=host --ipc=host vault.habana.ai/gaudi-docker/{{ VERSION }}/ubuntu24.04/habanalabs/pytorch-upstream-installer-{{ PT_VERSION }}:latest
+        docker pull intel/gaudi-pytorch-installer:{{ VERSION }}-{{ SYNAPSE_REVISION }}-ptupstream-{{ PT_VERSION }}-ubuntu24.04
+        docker run -it --runtime=habana -e HABANA_VISIBLE_DEVICES=all -e OMPI_MCA_btl_vader_single_copy_mechanism=none --cap-add=sys_nice --net=host --ipc=host intel/gaudi-pytorch-installer:{{ VERSION }}-{{ SYNAPSE_REVISION }}-ptupstream-{{ PT_VERSION }}-ubuntu24.04
   
     For more information, see the [Intel Gaudi documentation](https://docs.habana.ai/en/latest/Installation_Guide/Bare_Metal_Fresh_OS.html#pull-prebuilt-containers).
   
