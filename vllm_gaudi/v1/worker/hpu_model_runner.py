@@ -7326,15 +7326,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 # resize (smart_resize / navit_resize / ...) pick the exact
                 # same grid as real traffic, guaranteeing a warmup cache hit.
                 processor_inputs = self._build_raw_image_processor_inputs(processor, modality, count, width, height)
-            elif self.is_kimi_k3:
-                # Kimi-K3 dummy builders have no get_dummy_processor_inputs
-                processor_inputs = processor.get_dummy_inputs(
-                    seq_len=self.model_config_copy.max_model_len,
-                    mm_counts={modality: count},
-                    mm_options=mm_options,
-                )
             else:
-                processor_inputs = processor.dummy_inputs.get_dummy_processor_inputs(
+                # vllm#57967 moved get_dummy_processor_inputs from the dummy builder onto the processor.
+                processor_inputs = processor.get_dummy_inputs(
                     seq_len=self.model_config_copy.max_model_len,
                     mm_counts={modality: count},
                     mm_options=mm_options,
