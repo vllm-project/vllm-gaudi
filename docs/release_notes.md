@@ -14,6 +14,7 @@ This release is based on [vLLM 0.33.0](https://github.com/vllm-project/vllm/rele
 - Fixed output correctness for Qwen2.5-VL image inputs, Granite 4.0-H, sliced FusedSDPA, GDN prefill, structured output sampling, and sliding-window prefill with cached context.
 - Released host memory on worker shutdown and guarded sleep mode against host OOM in multi-model swap flows.
 - Added Ubuntu 22.04 with Python 3.11 Dockerfiles and restored the tcmalloc preload in the RHEL UBI Dockerfiles.
+- Moved to the Intel® Gaudi® Docker images on Docker Hub (`intel/gaudi-pytorch-installer`, `intel/gaudi-vllm`); the images are no longer available on `vault.habana.ai`.
 
 For a full list of changes, see the [Detailed Release Notes](release_notes_v0.33.0.md).
 

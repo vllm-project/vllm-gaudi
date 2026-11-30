@@ -14,6 +14,7 @@ This release is based on [vLLM v0.33.0](https://github.com/vllm-project/vllm/rel
 - Fixed output correctness for Qwen2.5-VL image inputs, Granite 4.0-H, sliced FusedSDPA, GDN prefill, structured output sampling, and sliding-window prefill with cached context.
 - Released host memory on worker shutdown and guarded sleep mode against host OOM in multi-model swap flows.
 - Added Ubuntu 22.04 with Python 3.11 Dockerfiles and restored the tcmalloc preload in the RHEL UBI Dockerfiles.
+- Moved to the Intel® Gaudi® Docker images on Docker Hub (`intel/gaudi-pytorch-installer`, `intel/gaudi-vllm`); the images are no longer available on `vault.habana.ai`.
 
 ---
 
@@ -96,6 +97,7 @@ This release is based on [vLLM v0.33.0](https://github.com/vllm-project/vllm/rel
 - Intel® Gaudi® 2 is no longer supported. The last release that supports Intel® Gaudi® 2 is v0.30.0 on Intel® Gaudi® Software v1.24.2.
 - The HPU Seed-OSS model override was removed after upstream vLLM removed the module it extended. ([#1880](https://github.com/vllm-project/vllm-gaudi/pull/1880))
 - NIXL-based KV transfer requires NIXL 1.5.0 or later. The libfabric (OFI) prefill/decode disaggregation path is not validated in this release until an OFI-enabled NIXL 1.5 build is available. ([#1900](https://github.com/vllm-project/vllm-gaudi/pull/1900))
+- Intel® Gaudi® Docker images are no longer published on `vault.habana.ai`. Use the images on Docker Hub: [intel/gaudi-pytorch-installer](https://hub.docker.com/r/intel/gaudi-pytorch-installer) and [intel/gaudi-vllm](https://hub.docker.com/r/intel/gaudi-vllm). The RHEL UBI Dockerfiles install Intel® Gaudi® packages from `repositories.intel.com/gaudisw`. ([#2053](https://github.com/vllm-project/vllm-gaudi/pull/2053))
 - The Ubuntu Dockerfiles use the Docker Hub tag scheme `<VERSION>-<REVISION>-pt<fork|upstream>-<PT_VERSION>-<BASE_NAME>[-python3.11]`. The `TORCH_TYPE_SUFFIX` and `REPO_TYPE` build arguments are replaced by `TORCH_TYPE` (`fork` or `upstream`), and the Python 3.11 suffix is now `-python3.11`. ([#2053](https://github.com/vllm-project/vllm-gaudi/pull/2053))
 
 ---
