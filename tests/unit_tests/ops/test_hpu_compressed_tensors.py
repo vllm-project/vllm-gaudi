@@ -574,6 +574,33 @@ def test_int4_moe_schema_miss_is_not_cached(monkeypatch):
     assert hpu_ext_ops.int4_moe_supports_non_gated()
 
 
+@pytest.mark.parametrize("global_num_experts, expected", [(0, None), (512, 512)])
+def test_wna16_native_int4_passes_total_experts(monkeypatch, global_num_experts, expected):
+    """The int4 kernel gets total_experts when the model's expert count is known, and no such argument otherwise."""
+    seen = {}
+
+    def fake_int4_fused_weights(**kwargs):
+        seen.update(kwargs)
+        return kwargs["hidden_states"]
+
+    monkeypatch.setattr(torch.ops.hpu, "mixture_of_experts",
+                        SimpleNamespace(int4_fused_weights=fake_int4_fused_weights))
+    op = hpu_ext_ops.VllmMixtureOfExpertsOpWNA16(2, 0, 1, native_int4=True, global_num_experts=global_num_experts)
+    op._cached_int4 = ((torch.zeros(1), ) * 2, ) * 4
+    x = torch.zeros(4, 8)
+    op._forward_native_int4(x, torch.zeros(4, 1, dtype=torch.int64), torch.ones(4, 1), False, "relu2")
+    assert seen.get("total_experts") == expected
+
+
+def test_moe_op_passes_total_experts_without_chunk_size(default_vllm_config: None):
+    """total_experts no longer depends on VLLM_MOE_CHUNK being set."""
+    op = hpu_ext_ops.VllmMixtureOfExpertsOp(512, 2, 0, 1)
+    op.chunk_size_list = []
+    assert op._get_extra_kwargs(16) == {"total_experts": 512}
+    op.chunk_size_list, op.token_boundary_list = [64, 128], [32, 1024]
+    assert op._get_extra_kwargs(16) == {"total_experts": 512, "chunk_size": 64}
+
+
 @pytest.mark.parametrize("reason", ["g_idx", "w8a16", "no_overload"])
 def test_compressed_tensors_wna16_moe_method_native_int4_refusals(default_vllm_config: None, dist_init, monkeypatch,
                                                                   reason):

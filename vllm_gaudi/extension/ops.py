@@ -692,18 +692,17 @@ class VllmMixtureOfExpertsOpBase(torch.nn.Module):
         self.dispatch_func = dispatch_fn
 
     def _get_extra_kwargs(self, tokens_num: int):
+        # The total expert count lets the graph compiler expect the tail of chunks
+        # that get no tokens and mark it for dropping at run time, so pass it with
+        # or without an explicit chunk size.
+        kwargs = {"total_experts": self.global_num_experts}
         if self.chunk_size_list:
             chunk_size = self.chunk_size_list[-1]
             for idx, threshold in enumerate(self.token_boundary_list):
                 if tokens_num <= threshold:
                     chunk_size = self.chunk_size_list[idx]
                     break
-            kwargs = {
-                "chunk_size": chunk_size,
-                "total_experts": self.global_num_experts,
-            }
-        else:
-            kwargs = {}
+            kwargs["chunk_size"] = chunk_size
         return kwargs
 
     def _get_dispatch_func(self):
@@ -1640,7 +1639,12 @@ class VllmMixtureOfExpertsOpWNA16(torch.nn.Module):
       Only this path can run non-gated experts natively (is_gated=False).
     """
 
-    def __init__(self, num_experts: int, experts_min: int = 0, experts_max: int = 8, native_int4: bool = False):
+    def __init__(self,
+                 num_experts: int,
+                 experts_min: int = 0,
+                 experts_max: int = 8,
+                 native_int4: bool = False,
+                 global_num_experts: int = 0):
         super().__init__()
         self.w13_list = torch.nn.ModuleList([MoeWNA16Matmul() for _ in range(num_experts)])
         self.w2_list = torch.nn.ModuleList([MoeWNA16Matmul() for _ in range(num_experts)])
@@ -1649,6 +1653,9 @@ class VllmMixtureOfExpertsOpWNA16(torch.nn.Module):
         self.experts_min = experts_min
         self.experts_max = experts_max
         self.native_int4 = native_int4
+        # Experts of the whole model (all EP ranks), passed to the MoE op as
+        # total_experts so that the empty chunk tail can be dropped; 0 = unknown.
+        self.global_num_experts = global_num_experts
         # False makes the int4 kernel skip the gate split+multiply, for non-gated
         # experts whose w13 is the single I-wide up-projection. Set by the quant
         # method; gated layers keep True and their kernel call is unchanged.
@@ -1747,6 +1754,9 @@ class VllmMixtureOfExpertsOpWNA16(torch.nn.Module):
             tuple(m.weight_scale for m in self.w2_list),
         )
 
+    def _total_experts_kwargs(self) -> dict:
+        return {"total_experts": self.global_num_experts} if self.global_num_experts > 0 else {}
+
     def _forward_native_int4(self, x, topk_ids, topk_weights, permuted_weights, activation):
         """No dequantization: packed int4 goes straight to the fused kernel."""
 
@@ -1756,6 +1766,7 @@ class VllmMixtureOfExpertsOpWNA16(torch.nn.Module):
         # Passed only when non-gated, so gated layers keep working on bridges
         # whose int4_fused_weights has no is_gated argument.
         extra = {} if self.is_gated else {"is_gated": False}
+        extra.update(self._total_experts_kwargs())
 
         def call(lo, hi, sl):
             return torch.ops.hpu.mixture_of_experts.int4_fused_weights(
@@ -1825,7 +1836,8 @@ class VllmMixtureOfExpertsOpWNA16(torch.nn.Module):
                                                     permuted_weights=permuted_weights,
                                                     activation=activation,
                                                     experts_min=self.experts_min,
-                                                    experts_max=self.experts_max)
+                                                    experts_max=self.experts_max,
+                                                    **self._total_experts_kwargs())
         for i in range(self.moe_n_slice):
             w13_list_slice = w13_list[i * self.num_expert_per_group:(i + 1) * self.num_expert_per_group]
             w2_list_slice = w2_list[i * self.num_expert_per_group:(i + 1) * self.num_expert_per_group]
@@ -1841,6 +1853,7 @@ class VllmMixtureOfExpertsOpWNA16(torch.nn.Module):
                 activation=activation,
                 experts_min=min_expert,
                 experts_max=max_expert,
+                **self._total_experts_kwargs(),
             )
             htorch.core.mark_step()
             if i == 0:
