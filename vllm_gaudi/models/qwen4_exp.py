@@ -638,15 +638,22 @@ class HpuQSAIndexer(nn.Module):
         pooled = hpu_apply_qsa_rope(self.rotary_emb, first_positions, pooled)
 
         # Ring store: raw key of each REAL token row at offset lp % cr.
+        # A prefill chunk longer than cr repeats ring offsets inside this
+        # single assignment (duplicate-index write, undefined winner), so
+        # keep only the chunk's last cr real rows: every offset is then
+        # written exactly once.  Decode writes one row per request.
         ring_offset = logical_positions % cr
-        rows = token_mask.nonzero(as_tuple=False).reshape(-1)
+        if md.is_prompt:
+            ring_ok = token_mask & (logical_positions >= md.ctx0 + md.qlen - cr)
+        else:
+            ring_ok = token_mask
+        rows = ring_ok.nonzero(as_tuple=False).reshape(-1)
         if rows.numel():
             self.raw_key_ring[slot[rows], ring_offset[rows]] = \
                 raw_keys[rows, 0].to(self.raw_key_ring.dtype)
         # Compressed store: only the last token of each compress group
         # produces one pooled row; earlier tokens in the same group would
         # duplicate-index the same (slot, group_row). Gate on (lp+1)%cr==0.
-        # For ring mode (partial tail) last cr real rows carry the tail.
         group_row = torch.div(logical_positions, cr, rounding_mode="floor")
         store_ok = token_mask & ((logical_positions + 1) % cr == 0) & (group_row < self.max_rows_per_req)
         rows = store_ok.nonzero(as_tuple=False).reshape(-1)
