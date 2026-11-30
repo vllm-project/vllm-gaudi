@@ -63,7 +63,7 @@ The Dockerfile supports the following build arguments:
 
 | Build argument | Default value | Description |
 |----------------|---------------|-------------|
-| `ARTIFACTORY_URL` | `vault.habana.ai` | Intel Gaudi software repository URL. |
+| `ARTIFACTORY_URL` | `repositories.intel.com/gaudisw` | Intel Gaudi software repository URL. |
 | `SYNAPSE_VERSION` | `{{ VERSION }}` | Intel Gaudi software suite version. |
 | `SYNAPSE_REVISION` | `{{ SYNAPSE_REVISION }}` | Specific revision of the software suite. |
 | `BASE_NAME` | `rhel9.6` | Base RHEL UBI image version. |
