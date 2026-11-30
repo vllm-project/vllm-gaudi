@@ -1,19 +1,23 @@
 # Copyright (C) 2025 Habana Labs, Ltd. an Intel Company
 # SPDX-License-Identifier: Apache-2.0
 
-ARG DOCKER_URL=vault.habana.ai/gaudi-docker
-ARG VERSION=1.23.0
+# Tag scheme: <VERSION>-<REVISION>-pt<TORCH_TYPE>-<PT_VERSION>-<BASE_NAME>
+ARG DOCKER_URL=intel/gaudi-pytorch-installer
+ARG VERSION=1.24.3
+ARG REVISION=268
 ARG BASE_NAME=ubuntu24.04
-ARG PT_VERSION=2.9.0
-ARG REVISION=latest
-ARG REPO_TYPE=habanalabs
+ARG PT_VERSION=2.14.1
+# torchaudio has no release past 2.11.0, so it cannot follow PT_VERSION (move it back once one exists)
+ARG TORCHAUDIO_VERSION=2.11.0
+# Set TORCH_TYPE to 'upstream' for upstream PyTorch, 'fork' for the Intel Gaudi PyTorch fork
+ARG TORCH_TYPE=fork
 
-FROM ${DOCKER_URL}/${VERSION}/${BASE_NAME}/${REPO_TYPE}/pytorch-installer-${PT_VERSION}:${REVISION}
+FROM ${DOCKER_URL}:${VERSION}-${REVISION}-pt${TORCH_TYPE}-${PT_VERSION}-${BASE_NAME}
 
 ARG VLLM_GAUDI_COMMIT=main
 # VLLM_COMMIT can be overridden by user, defaults to last compatible version
 ARG VLLM_COMMIT=
-ARG PT_VERSION
+ARG TORCHAUDIO_VERSION
 
 ENV OMPI_MCA_btl_vader_single_copy_mechanism=none
 
@@ -54,10 +58,10 @@ RUN mkdir -p $VLLM_PLUGIN_PATH && \
     git checkout $VLLM_GAUDI_COMMIT && \
     VLLM_TARGET_DEVICE=hpu && pip install -v $VLLM_PLUGIN_PATH --no-build-isolation
 
-# Install torchaudio (CPU wheel, matching PyTorch version in base image)
+# Install torchaudio (CPU wheel, pinned separately from the PyTorch version in the base image)
 # torchaudio is imported from upstream vLLM code (e.g. via Ovis model registration)
 RUN pip install datasets && \
     pip install pandas && \
-    pip install --no-deps --extra-index-url https://download.pytorch.org/whl/cpu torchaudio==${PT_VERSION}
+    pip install --no-deps --extra-index-url https://download.pytorch.org/whl/cpu torchaudio==${TORCHAUDIO_VERSION}
 
 ENTRYPOINT ["/bin/bash"]
