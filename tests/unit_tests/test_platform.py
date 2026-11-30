@@ -15,6 +15,9 @@ Covers:
   disaggregation, excludes granitemoehybrid, and always honors an explicit
   VLLM_COMPACT_GDN override.
 """
+import functools
+import weakref
+import gc
 import os
 import re
 from types import SimpleNamespace
@@ -179,8 +182,9 @@ def test_compact_gdn_inactive_without_gdn_layers():
     assert HpuPlatform._compact_gdn_active(_fake_vllm_config(gdn_layers=0)) is False
 
 
-def test_compact_gdn_excludes_granitemoehybrid():
-    cfg = _fake_vllm_config(model_type="granitemoehybrid", gdn_layers=4)
+@pytest.mark.parametrize("model_type", ["granitemoehybrid", "jamba"])
+def test_compact_gdn_excludes_relabeled_mamba_hybrids(model_type):
+    cfg = _fake_vllm_config(model_type=model_type, gdn_layers=4)
     assert HpuPlatform._compact_gdn_active(cfg) is False
 
 
@@ -428,6 +432,119 @@ def test_update_block_size_keeps_128_for_llama4_multi_backend_selection():
     assert vllm_config.cache_config.block_size == 128
 
 
+@pytest.mark.parametrize("chunk_attr, chunk, block_size, expected", [
+    ("mamba_chunk_size", 256, 896, 1024),
+    ("chunk_size", 256, 896, 1024),
+    ("mamba_chunk_size", 256, 208, 256),
+    ("mamba_chunk_size", 256, 768, 768),
+    ("mamba_chunk_size", 64, 160, 256),
+    ("mamba_chunk_size", 64, 192, 256),
+    ("mamba_chunk_size", 64, 256, 256),
+    (None, 256, 896, 896),
+])
+def test_update_block_size_aligns_mamba_block_to_chunk_size(chunk_attr, chunk, block_size, expected):
+    from vllm.platforms import Platform
+
+    attn_1tok = 512
+    cache_config = SimpleNamespace(
+        block_size=128,
+        user_specified_block_size=False,
+        mamba_cache_mode="align",
+        mamba_block_size=block_size,
+        mamba_page_size_padded=block_size * attn_1tok,
+    )
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="falcon_h1"),
+            hf_text_config=SimpleNamespace(**({
+                chunk_attr: chunk
+            } if chunk_attr else {})),
+            is_hybrid=True,
+        ),
+        cache_config=cache_config,
+    )
+
+    def _align_hybrid(vllm_config):
+        vllm_config.cache_config.block_size = block_size
+
+    with patch.object(Platform, "update_block_size_for_backend", _align_hybrid):
+        HpuPlatform.update_block_size_for_backend(vllm_config)
+
+    assert cache_config.block_size == expected
+    assert cache_config.mamba_block_size == expected
+    assert cache_config.mamba_page_size_padded == expected * attn_1tok
+
+
+@pytest.mark.parametrize("block_size, expected", [
+    (208, 256),
+    (768, 768),
+])
+def test_update_block_size_aligns_mamba_block_without_mamba_cache_mode_field(block_size, expected):
+    # New vLLM CacheConfig has no mamba_cache_mode; the mamba-aligned case is
+    # enable_prefix_caching=True.
+    from vllm.platforms import Platform
+
+    attn_1tok = 512
+    cache_config = SimpleNamespace(
+        block_size=128,
+        user_specified_block_size=False,
+        enable_prefix_caching=True,
+        mamba_block_size=block_size,
+        mamba_page_size_padded=block_size * attn_1tok,
+    )
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="falcon_h1"),
+            hf_text_config=SimpleNamespace(mamba_chunk_size=256),
+            is_hybrid=True,
+        ),
+        cache_config=cache_config,
+    )
+
+    def _align_hybrid(vllm_config):
+        vllm_config.cache_config.block_size = block_size
+
+    with patch.object(Platform, "update_block_size_for_backend", _align_hybrid):
+        HpuPlatform.update_block_size_for_backend(vllm_config)
+
+    assert cache_config.block_size == expected
+    assert cache_config.mamba_block_size == expected
+    assert cache_config.mamba_page_size_padded == expected * attn_1tok
+
+
+def test_update_block_size_no_align_without_prefix_caching():
+    # Without the mamba_cache_mode field and without prefix caching, the
+    # mamba block must not be re-aligned.
+    from vllm.platforms import Platform
+
+    attn_1tok = 512
+    cache_config = SimpleNamespace(
+        block_size=128,
+        user_specified_block_size=False,
+        enable_prefix_caching=False,
+        mamba_block_size=208,
+        mamba_page_size_padded=208 * attn_1tok,
+    )
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="falcon_h1"),
+            hf_text_config=SimpleNamespace(mamba_chunk_size=256),
+            is_hybrid=True,
+        ),
+        cache_config=cache_config,
+    )
+
+    def _align_hybrid(vllm_config):
+        vllm_config.cache_config.block_size = 208
+
+    with patch.object(Platform, "update_block_size_for_backend", _align_hybrid):
+        HpuPlatform.update_block_size_for_backend(vllm_config)
+
+    assert cache_config.block_size == 208
+    assert cache_config.mamba_block_size == 208
+    assert cache_config.mamba_page_size_padded == 208 * attn_1tok
+
+
 def test_check_and_update_config_does_not_rescale_granitemoehybrid_mamba_page_size(monkeypatch):
     """Regression: check_and_update_config must NOT rescale mamba_page_size_padded
     for granitemoehybrid models.
@@ -536,7 +653,7 @@ def test_validate_request_accepts_prompt_logprobs_start_zero_and_thinking_budget
     HpuPlatform.validate_request(None, params)
 
 
-def _engine_config(*, async_scheduling=False, pipeline_parallel_size=1, speculative_config=None):
+def _engine_config(*, async_scheduling=False, pipeline_parallel_size=1, speculative_config=None, watermark_config=None):
     """A minimal non-hybrid config that check_and_update_config accepts."""
     return SimpleNamespace(
         model_config=SimpleNamespace(
@@ -555,6 +672,7 @@ def _engine_config(*, async_scheduling=False, pipeline_parallel_size=1, speculat
         load_config=SimpleNamespace(device=None),
         scheduler_config=SimpleNamespace(async_scheduling=async_scheduling, scheduler_cls=None),
         speculative_config=speculative_config,
+        watermark_config=watermark_config,
     )
 
 
@@ -596,8 +714,8 @@ def _dflash_spec(architectures, layer_types=None):
 _UNSUPPORTED_ENGINE_FEATURES = [
     ("return_sampling_mask", lambda c: setattr(c.model_config, "return_sampling_mask", True)),
     ("enable_trace_replay", lambda c: setattr(c.model_config, "enable_trace_replay", True)),
-    ("HiSparse", lambda c: setattr(c, "attention_config", SimpleNamespace(hisparse_config=object()))),
-    ("watermarking", lambda c: setattr(c, "watermark_config", object())),
+    ("watermarking with speculative decoding", lambda c:
+     (setattr(c, "watermark_config", object()), setattr(c, "speculative_config", _spec_config()))),
     ("prefill context parallel", lambda c: setattr(c.parallel_config, "prefill_context_parallel_size", 2)),
     ("custom speculative method 'mine'",
      lambda c: setattr(c, "speculative_config", _spec_config(custom_method="mine"))),
@@ -649,6 +767,14 @@ def test_mrv2_only_features_fail_at_startup(feature, enable):
     _assert_refused_at_startup(feature, enable)
 
 
+def test_watermarking_without_speculative_decoding_passes_startup():
+    _run_check_and_update_config(_engine_config(watermark_config=object()))
+
+
+def test_hisparse_is_rejected_by_upstream_platform_check():
+    assert HpuPlatform.get_hisparse_backend_cls() is None
+
+
 @pytest.mark.parametrize(
     "speculative_config",
     [None, _spec_config(), _dflash_spec(["DFlashDraftModel"], ["full_attention"])])
@@ -696,3 +822,71 @@ def test_beam_search_step_with_allowlist_is_refused(allowed_token_ids, refused):
         return
     with pytest.raises(VLLMValidationError, match="logprob_token_ids is not supported on HPU"):
         HpuPlatform.validate_request(None, params)
+
+
+def test_make_synced_weight_loader_preserves_self():
+    """Verify that bound and plain loaders are wrapped correctly and retain self."""
+
+    class _Layer:
+
+        def __init__(self):
+            self.called = False
+
+        def load(self, param, w, shard_id=None):
+            self.called = True
+            return (param, w, shard_id)
+
+    layer = _Layer()
+    original = layer.load
+    wrapped = HpuPlatform.make_synced_weight_loader(original)
+
+    # Bound method case
+    assert hasattr(wrapped, "__self__"), "Wrapped loader should be a bound method"
+    assert wrapped.__self__ is layer
+    res = wrapped("P", "W", shard_id=3)
+    assert res == ("P", "W", 3)
+    assert layer.called is True
+
+    # Plain function case
+    def fn(param, loaded_weight, shard_id=None):
+        return (param, loaded_weight, shard_id)
+
+    wrapped_plain = HpuPlatform.make_synced_weight_loader(fn)
+    assert not hasattr(wrapped_plain, "__self__")
+    assert wrapped_plain("P", "W", shard_id=3) == ("P", "W", 3)
+
+    # Partial case
+    def fn2(a, param, w):
+        return (a, param, w)
+
+    wrapped_partial = HpuPlatform.make_synced_weight_loader(functools.partial(fn2, 7))
+    assert wrapped_partial("P", "W") == (7, "P", "W")
+
+
+def test_make_synced_weight_loader_release_layer():
+    """Verify that wrapped loader allows layer release via sanitize_layer_refs."""
+    from vllm.model_executor.model_loader.reload.sanitize import sanitize_layer_refs, restore_layer_refs
+
+    class _Layer(torch.nn.Module):
+
+        def __init__(self):
+            super().__init__()
+
+        def load(self, param, w):
+            return self
+
+    layer = _Layer()
+    t = torch.empty(1)
+    t.weight_loader = HpuPlatform.make_synced_weight_loader(layer.load)
+
+    ref = weakref.ref(layer)
+    sanitize_layer_refs(t, layer)
+
+    del layer
+    gc.collect()
+    assert ref() is None, "Layer should have been released after sanitation"
+
+    # Test restoration
+    new_layer = _Layer()
+    restore_layer_refs(t, new_layer)
+    assert t.weight_loader.__self__ is new_layer, "Restored loader should be bound to new layer"

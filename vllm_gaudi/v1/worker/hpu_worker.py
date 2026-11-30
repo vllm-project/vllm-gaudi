@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """A GPU worker class."""
+from collections.abc import Iterable
 import contextlib
 import gc
 import itertools
@@ -30,6 +31,8 @@ from vllm.distributed.kv_transfer import (
     has_kv_transfer_group,
 )
 from vllm.distributed.parallel_state import get_pp_group, get_tp_group
+from vllm.lora.request import LoRARequest
+from vllm.model_executor.model_loader import ShardedStateLoader, TensorizerLoader
 from vllm.utils.torch_utils import (STR_DTYPE_TO_TORCH_DTYPE, get_dtype_size, set_random_seed)
 from vllm.v1.kv_cache_interface import (AttentionSpec, KVCacheConfig, KVCacheLayerConfig, MambaSpec)
 from vllm.v1.outputs import (DraftTokenIds, AsyncModelRunnerOutput, ModelRunnerOutput)
@@ -48,6 +51,7 @@ logger = init_logger()
 _QUANT_CONFIG_UNCHANGED = object()
 
 if TYPE_CHECKING:
+    from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
 
@@ -394,6 +398,19 @@ class HPUWorker(WorkerBase):
             self.model_runner = HPUModelRunner(vllm_config=self.vllm_config, is_driver_worker=self.is_driver_worker)
         self.init_profiler()
 
+    def reload_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
+        with set_current_vllm_config(self.vllm_config):
+            self.model_runner.reload_weights(
+                weights_iterator=weights_iterator,
+                weights_path=weights_path,
+                is_checkpoint_format=is_checkpoint_format,
+            )
+
     def shutdown(self):
         self._model_runner_stash.clear()
         self._model_runner_state_stash.clear()
@@ -417,6 +434,40 @@ class HPUWorker(WorkerBase):
 
     def get_model(self) -> nn.Module:
         return self.model_runner.get_model()  # type: ignore[union-attr]
+
+    def add_lora(self, lora_request: LoRARequest) -> bool:
+        return self.model_runner.add_lora(lora_request)  # type: ignore[union-attr]
+
+    def remove_lora(self, lora_id: int) -> bool:
+        return self.model_runner.remove_lora(lora_id)  # type: ignore[union-attr]
+
+    def pin_lora(self, lora_id: int) -> bool:
+        return self.model_runner.pin_lora(lora_id)  # type: ignore[union-attr]
+
+    def list_loras(self) -> set[int]:
+        return self.model_runner.list_loras()  # type: ignore[union-attr]
+
+    def save_sharded_state(
+        self,
+        path: str,
+        pattern: str | None = None,
+        max_size: int | None = None,
+    ) -> None:
+        with self.model_runner.uncompiled_model() as model:  # type: ignore[union-attr]
+            ShardedStateLoader.save_model(
+                model,
+                path,
+                pattern=pattern,
+                max_size=max_size,
+            )
+
+    def save_tensorized_model(self, tensorizer_config: "TensorizerConfig") -> None:
+        with self.model_runner.uncompiled_model() as model:  # type: ignore[union-attr]
+            TensorizerLoader.save_model(
+                model,
+                tensorizer_config=tensorizer_config,
+                model_config=self.model_config,
+            )
 
     def unload_model(self) -> dict[str, float | None]:
         """Stash the current HPUModelRunner (weights already on CPU from sleep)
@@ -613,8 +664,9 @@ class HPUWorker(WorkerBase):
                 single_kv_block_size_bytes += layer_spec.page_size_bytes
 
             elif isinstance(layer_spec, MambaSpec):
-                dtype0 = layer_spec.dtypes[0]
-                dtype1 = layer_spec.dtypes[1]
+                dtypes = layer_spec.dtypes
+                dtype0 = dtypes[0]
+                dtype1 = dtypes[1] if len(dtypes) > 1 else dtypes[0]
 
                 # Use an empty tensor instead of `None`` to force Dynamo to pass
                 # it by reference, rather by specializing on the value ``None``.
@@ -728,23 +780,38 @@ class HPUWorker(WorkerBase):
                     format_bytes(real_attn), format_bytes(real_mamba))
                 available = adjusted
 
-        if has_attn and has_standard_mamba:
-            # Standard Mamba2 + ATN hybrids (e.g. Granite): the
-            # naive_mamba_cache_sharing path allocates independent
-            # tensors per layer type, so the real per-block cost is
-            # attn_page + mamba_state (not max(attn, mamba)).
-            attn_page_size = next(s.page_size_bytes for s in kv_cache_spec.values() if isinstance(s, AttentionSpec))
-            mamba_state_per_block = next(
-                sum(math.prod(sh) * get_dtype_size(dt) for sh, dt in zip(s.shapes, s.dtypes))
-                for s in kv_cache_spec.values() if isinstance(s, MambaSpec) and s.mamba_type not in _GDN_MAMBA_TYPES)
-            if attn_page_size > 0:
-                ratio = attn_page_size / (attn_page_size + mamba_state_per_block)
-                adjusted = int(available * ratio)
+        if (has_attn and has_standard_mamba
+                and self.model_runner.use_naive_mamba_cache_sharing  # type: ignore[union-attr]
+                and not self.model_runner.use_hybrid_cache):  # type: ignore[union-attr]
+            # Standard Mamba + ATN hybrids (e.g. Granite, Jamba): the
+            # naive_mamba_cache_sharing path allocates an independent tensor
+            # per layer, while the engine sizes blocks assuming the layers of
+            # different groups share tensors. Scale the budget by the ratio of
+            # the engine's bytes per block to the bytes this worker allocates.
+            from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
+            from vllm.v1.core.kv_cache_planning import (get_kv_cache_groups_from_builder,
+                                                        _pool_bytes_per_block_from_builder)
+            builder = get_kv_cache_config_builder(self.vllm_config)
+            layer_configs = self.model_runner.get_kv_cache_layer_configs()  # type: ignore[union-attr]
+            kv_cache_groups = get_kv_cache_groups_from_builder(builder, self.vllm_config, layer_configs)
+            engine_bytes_per_block = _pool_bytes_per_block_from_builder(builder, self.vllm_config, kv_cache_groups)
+            hpu_bytes_per_block = 0
+            mamba_seen = set()
+            for group in kv_cache_groups:
+                for layer_pos, layer_spec in enumerate(group.kv_cache_specs.values()):
+                    if isinstance(layer_spec, AttentionSpec):
+                        hpu_bytes_per_block += layer_spec.real_page_size_bytes
+                    elif (layer_spec, layer_pos) not in mamba_seen:
+                        mamba_seen.add((layer_spec, layer_pos))
+                        hpu_bytes_per_block += sum(
+                            math.prod(sh) * get_dtype_size(dt) for sh, dt in zip(layer_spec.shapes, layer_spec.dtypes))
+            if hpu_bytes_per_block > engine_bytes_per_block:
+                adjusted = int(available * engine_bytes_per_block / hpu_bytes_per_block)
                 logger.info(
-                    "Hybrid model (standard Mamba2 + ATN): adjusted "
-                    "usable KV cache from %s to %s (attn_page=%d, "
-                    "mamba_state=%d, ratio=%.3f)", format_bytes(available), format_bytes(adjusted), attn_page_size,
-                    mamba_state_per_block, ratio)
+                    "Hybrid model (standard Mamba + ATN): adjusted "
+                    "usable KV cache from %s to %s (engine_bytes_per_block=%d, "
+                    "hpu_bytes_per_block=%d)", format_bytes(available), format_bytes(adjusted), engine_bytes_per_block,
+                    hpu_bytes_per_block)
                 available = adjusted
 
         # Core vLLM's determine_available_memory contract returns an int
@@ -843,6 +910,9 @@ class HPUWorker(WorkerBase):
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         return self.model_runner.get_supported_tasks()  # type: ignore[union-attr]
+
+    def get_encoder_timing_stats(self) -> dict[str, dict[str, float | int]]:
+        return self.model_runner.get_encoder_timing_stats()  # type: ignore[union-attr]
 
     def take_draft_token_ids(self) -> Optional[DraftTokenIds]:
         return self.model_runner.take_draft_token_ids()  # type: ignore[union-attr]

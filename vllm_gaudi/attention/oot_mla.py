@@ -148,6 +148,11 @@ class HPUMLAAttention(MLAAttention):
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if attn_metadata is None:
+            # Profiling run (mirrors upstream MLAAttention.forward_impl).
+            if output is not None:
+                return output.fill_(0)
+            return torch.zeros((q.shape[0], self.num_heads * self.v_head_dim), dtype=q.dtype, device=q.device)
         is_prefill = attn_metadata.is_prompt
 
         if not is_prefill:
@@ -171,17 +176,18 @@ class HPUMLAAttention(MLAAttention):
             self.impl.latent_cache_k(latent_vec_k, kv_cache[0], slot_mapping)
 
         if is_prefill:
-            output = self.impl.forward_mha(q, latent_vec_k, kv_cache, attn_metadata)
-            return output
+            attn_out = self.impl.forward_mha(q, latent_vec_k, kv_cache, attn_metadata)
         elif self.use_sparse and getattr(self.impl, 'topk_indices_buffer', None) is not None:
             query = torch.cat((decode_ql_nope, q_pe), dim=-1)
-            output = self.impl.forward_mqa_sparse(query, kv_cache, attn_metadata, self.impl.topk_indices_buffer)
-            output = self._v_up_proj(output)
-            return output
+            attn_out = self.impl.forward_mqa_sparse(query, kv_cache, attn_metadata, self.impl.topk_indices_buffer)
+            attn_out = self._v_up_proj(attn_out)
         else:
-            output = self.impl.forward_mqa(decode_ql_nope, q_pe, kv_cache, attn_metadata)
-            output = self._v_up_proj(output)
-            return output
+            attn_out = self.impl.forward_mqa(decode_ql_nope, q_pe, kv_cache, attn_metadata)
+            attn_out = self._v_up_proj(attn_out)
+        if output is None:
+            return attn_out
+        output.copy_(attn_out.reshape(output.shape))
+        return output
 
     def process_weights_after_loading(self) -> None:
         act_dtype = self.act_dtype
@@ -239,14 +245,20 @@ class HPUMLAAttention(MLAAttention):
             if not should_load_quant_weights(quant_method):
                 set_default_quant_scales(self, register_buffer=False)
         else:
-            # Non-FP8 kv_b_proj: use upstream logic as before.
+            # Non-FP8: the upstream pass rebinds W_UV/W_UK_T (vllm#48251); cache the storage for reuse.
+            prev_storage = {}
+            for name in ("W_UV", "W_UK_T"):
+                param = getattr(self, name, None)
+                if isinstance(param, torch.nn.Parameter) and not param.is_meta and param.is_contiguous():
+                    prev_storage[name] = param.data
             MLAAttention.process_weights_after_loading(self)
-            # Since vllm#48251 base registers W_UV/W_UK_T as nn.Parameter (via
-            # replace_parameter), so a plain tensor reassignment raises
-            # TypeError. Route the contiguous() update through replace_parameter
-            # to preserve the registration.
-            replace_parameter(self, "W_UV", self.W_UV.contiguous())
-            replace_parameter(self, "W_UK_T", self.W_UK_T.contiguous())
+            for name in ("W_UV", "W_UK_T"):
+                weight = getattr(self, name).contiguous()
+                prev = prev_storage.get(name)
+                if (prev is not None and prev.shape == weight.shape and prev.dtype == weight.dtype
+                        and prev.device == weight.device):
+                    weight = prev.copy_(weight)
+                replace_parameter(self, name, weight)
 
     # NOTE(Chendi): PR25184 using output buffer as default, which can't be used in HPU Graph,
     # so we override and always return a new tensor

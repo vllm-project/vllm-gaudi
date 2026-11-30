@@ -395,7 +395,10 @@ class HPUMLAImpl(MLACommonImpl[HPUAttentionMetadata], torch.nn.Module):
 
     # NOTE(Xinyu): Make the loaded weight contiguous to avoid the transpose
     # during each graph execution
-    def process_weights_after_loading(self, act_dtype: torch.dtype):
+    def process_weights_after_loading(self, act_dtype: Optional[torch.dtype] = None):
+        # act_dtype is optional: finalize_model_weights calls this without it.
+        if act_dtype is None:
+            return
         super().process_weights_after_loading(act_dtype)
         # Upstream moved MLA weight packing off the attention impl onto the
         # MLAAttention module, so the base process_weights_after_loading is now
@@ -526,6 +529,10 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
 
         self.is_chunked_attention = False
 
+    def process_weights_after_loading(self, act_dtype: Optional[torch.dtype] = None):
+        # act_dtype is optional: finalize_model_weights calls this without it.
+        del act_dtype
+
     def _maybe_init_alibi_biases(
         self,
         max_seq_len,
@@ -555,6 +562,8 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
         kv_cache: torch.Tensor,
         attn_metadata: HPUAttentionMetadata,
         output: Optional[torch.Tensor] = None,
+        output_scale: Optional[torch.Tensor] = None,
+        output_block_scale: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Forward pass with PagedAttention.
 
@@ -566,11 +575,20 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
                 KV-shared layers that project Q only
             kv_cache = [2, num_blocks, block_size * num_kv_heads * head_size]
             attn_metadata: Metadata for attention.
+            output: tensor the attention result is written into.
+            output_scale: scale for fused output quantization; not supported.
+            output_block_scale: block scale for fused output quantization;
+                not supported.
         Returns:
             shape = [num_tokens, num_heads * head_size]
         """
+        if output_scale is not None or output_block_scale is not None:
+            raise NotImplementedError("fused output quantization is not yet supported for HPUAttentionImpl")
+        if attn_metadata is None:
+            # Profiling run.
+            return output.fill_(0) if output is not None else torch.zeros_like(query)
         if self.attn_type == AttentionType.ENCODER_DECODER:
-            return self.forward_encoder_decoder(
+            attn_out = self.forward_encoder_decoder(
                 query=query,
                 key=key,
                 value=value,
@@ -579,6 +597,10 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
                 k_scale=layer._k_scale_float,
                 v_scale=layer._k_scale_float,
             )
+            if output is not None:
+                output.copy_(attn_out.reshape(output.shape))
+                return output
+            return attn_out
         # Set return shape
         output_shape = query.shape
         if query.dim() == 2:
@@ -713,7 +735,7 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
                                        valid_seq_lengths=attn_metadata.seq_lens_tensor,
                                        **common_args)
 
-            output = out.reshape(batch_size, seq_len, hidden_size)
+            attn_out = out.reshape(batch_size, seq_len, hidden_size)
         else:
             # Decoding run.
             # GAUDISW-248985: decode block_list is the contiguous-identity layout, so
@@ -758,18 +780,21 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
                     )
 
             if key_cache is None:
-                return torch.zeros(*output_shape, dtype=query.dtype, device=query.device)
-
-            output = HPUPagedAttention.forward_decode(query=query,
-                                                      block_mapping=block_mapping,
-                                                      block_bias=attn_bias,
-                                                      block_groups=block_groups,
-                                                      position_bias=self.position_bias,
-                                                      **self.common_attention_args(block_list, key_cache, value_cache,
-                                                                                   attn_metadata.block_size, k_scales,
-                                                                                   v_scales))
-
-        return output.view(*output_shape)
+                # No KV cache yet: memory-profiling run.
+                attn_out = torch.zeros(*output_shape, dtype=query.dtype, device=query.device)
+            else:
+                attn_out = HPUPagedAttention.forward_decode(query=query,
+                                                            block_mapping=block_mapping,
+                                                            block_bias=attn_bias,
+                                                            block_groups=block_groups,
+                                                            position_bias=self.position_bias,
+                                                            **self.common_attention_args(
+                                                                block_list, key_cache, value_cache,
+                                                                attn_metadata.block_size, k_scales, v_scales))
+        if output is None:
+            return attn_out.view(*output_shape)
+        output.copy_(attn_out.reshape(output.shape))
+        return output
 
     def common_attention_args(self,
                               block_list=None,

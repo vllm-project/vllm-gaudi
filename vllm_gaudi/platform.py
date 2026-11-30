@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import math
 import os
+import types
 from typing import TYPE_CHECKING, Optional, Union
 
 import torch
@@ -121,6 +123,11 @@ class HpuPlatform(Platform):
                     raise ValueError(f"Unknown vLLM environment variable detected: {env}")
                 logger.warning("Unknown vLLM environment variable detected: %s", env)
 
+    @property
+    def supported_dtypes(self) -> list[torch.dtype]:
+        # float16 runs as bfloat16 (see check_and_update_config).
+        return [torch.bfloat16, torch.float32]
+
     @classmethod
     def is_hpu(cls) -> bool:
         return True
@@ -197,6 +204,12 @@ class HpuPlatform(Platform):
 
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
+        # Register OOT ops on paths that build configs/models without the
+        # engine (EngineArgs loads general plugins; tests do not).
+        import vllm.plugins as vllm_plugins
+
+        if not vllm_plugins.plugins_loaded:
+            vllm_plugins.load_general_plugins()
         # Apply torch.compile/eager-only env defaults here (engine construction
         # time) instead of at plugin registration time, so they cannot leak into
         # a lazy-mode subprocess (GAUDISW-248809) and always respect values the
@@ -288,15 +301,23 @@ class HpuPlatform(Platform):
                                "VLLM_WORKER_MULTIPROC_METHOD=fork explicitly.")
                 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
-        if (vllm_config.model_config is not None and vllm_config.model_config.dtype in (torch.float16, torch.float32)):
+        model_config = vllm_config.model_config
+        if model_config is not None and model_config.dtype in (torch.float16, torch.float32):
             logger.warning("The HPU backend currently does not support %s. "
-                           "Using bfloat16 instead.", vllm_config.model_config.dtype)
-            vllm_config.model_config.dtype = torch.bfloat16
+                           "Using bfloat16 instead.", model_config.dtype)
+            model_config.dtype = torch.bfloat16
+            # LoRA weights must share the model dtype, but upstream resolved
+            # lora_dtype from the original dtype earlier.
+            if vllm_config.lora_config is not None and vllm_config.lora_config.lora_dtype != torch.bfloat16:
+                logger.warning(
+                    "The HPU LoRA backend requires bfloat16 LoRA weights. "
+                    "Forcing lora_dtype from %s to bfloat16.", vllm_config.lora_config.lora_dtype)
+                vllm_config.lora_config.lora_dtype = torch.bfloat16
 
         from vllm.config import CompilationMode, CUDAGraphMode
         compilation_config = vllm_config.compilation_config
         # Activate custom ops for v1.
-        compilation_config.custom_ops = ["all"]
+        compilation_config.custom_ops = ["all", *(op for op in compilation_config.custom_ops if op.startswith("-"))]
         compilation_config.cudagraph_mode = CUDAGraphMode.NONE
         compilation_config.cudagraph_capture_sizes = []
 
@@ -411,10 +432,8 @@ class HpuPlatform(Platform):
         for option in ("return_sampling_mask", "enable_trace_replay"):
             if getattr(model_config, option, False):
                 unsupported.append(option)
-        if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
-            unsupported.append("HiSparse")
-        if getattr(vllm_config, "watermark_config", None) is not None:
-            unsupported.append("watermarking")
+        if getattr(vllm_config, "watermark_config", None) is not None and spec is not None:
+            unsupported.append("watermarking with speculative decoding")
         if getattr(parallel_config, "prefill_context_parallel_size", 1) > 1:
             unsupported.append("prefill context parallel")
         if spec is not None:
@@ -608,6 +627,38 @@ class HpuPlatform(Platform):
             # MultiprocExecutor IPC) will not reset block_size.
             cache_config.user_specified_block_size = True
         super().update_block_size_for_backend(vllm_config)
+        if not is_granite_hybrid:
+            cls._align_mamba_block_to_chunk_size(vllm_config)
+
+    @classmethod
+    def _align_mamba_block_to_chunk_size(cls, vllm_config: "VllmConfig") -> None:
+        """Align the mamba block size to lcm(mamba chunk size, HPU block size 128)."""
+        from vllm.utils.math_utils import cdiv
+        model_config = vllm_config.model_config
+        cache_config = vllm_config.cache_config
+        # "mamba_cache_mode: align" was removed with vLLM main; prefix caching is
+        # its remaining definition for hybrid models.
+        mamba_cache_mode = getattr(cache_config, "mamba_cache_mode", None)
+        mamba_aligned = (mamba_cache_mode == "align" if mamba_cache_mode is not None else bool(
+            getattr(cache_config, "enable_prefix_caching", False)))
+        if (model_config is None or not model_config.is_hybrid or not mamba_aligned
+                or cache_config.mamba_page_size_padded is None):
+            return
+        hf_text_config = model_config.hf_text_config
+        chunk_size = (getattr(hf_text_config, "mamba_chunk_size", None) or getattr(hf_text_config, "chunk_size", None))
+        if not chunk_size:
+            return
+        old_block_size = cache_config.block_size
+        multiple = math.lcm(chunk_size, 128)
+        if old_block_size % multiple == 0 or cache_config.mamba_page_size_padded % old_block_size != 0:
+            return
+        new_block_size = multiple * cdiv(old_block_size, multiple)
+        attn_page_size_1_token = cache_config.mamba_page_size_padded // old_block_size
+        cache_config.mamba_page_size_padded = new_block_size * attn_page_size_1_token
+        cache_config.block_size = new_block_size
+        cache_config.mamba_block_size = new_block_size
+        logger.info("Raised hybrid block_size from %d to %d to be a multiple of mamba chunk size %d.", old_block_size,
+                    new_block_size, chunk_size)
 
     @classmethod
     def is_pin_memory_available(cls):
@@ -717,9 +768,9 @@ class HpuPlatform(Platform):
         model_config = getattr(vllm_config, 'model_config', None)
         if model_config is None:
             return False
-        # granitemoehybrid relabels plain mamba layers as "linear_attention"; the
-        # model runner excludes it explicitly or num_gdn is misdetected as > 0.
-        if getattr(model_config.hf_config, 'model_type', None) == 'granitemoehybrid':
+        # granitemoehybrid and jamba relabel plain mamba layers as "linear_attention";
+        # the model runner excludes them explicitly or num_gdn is misdetected as > 0.
+        if getattr(model_config.hf_config, 'model_type', None) in ('granitemoehybrid', 'jamba'):
             return False
         try:
             num_gdn = sum(
@@ -786,6 +837,15 @@ class HpuPlatform(Platform):
         """
         Wrap the original weight loader to make it synced.
         """
+        if isinstance(original_weight_loader, types.MethodType):
+            func = original_weight_loader.__func__
+
+            def _synced_method(self, param, *args, **kwargs):
+                out = func(self, param, *args, **kwargs)
+                torch.hpu.synchronize()
+                return out
+
+            return types.MethodType(_synced_method, original_weight_loader.__self__)
 
         def _synced_weight_loader(param, *args, **kwargs):
             out = original_weight_loader(param, *args, **kwargs)
