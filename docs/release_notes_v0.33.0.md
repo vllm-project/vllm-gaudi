@@ -57,7 +57,7 @@ This release is based on [vLLM v0.33.0](https://github.com/vllm-project/vllm/rel
 
 ## Plugin Core
 
-- Tracked upstream vLLM changes: MoE router factory `skip_padding` arguments, offloading-connector recency tracking, read-only executor `is_sleeping`, `apply_lora_full_linear` on `PunicaWrapperHPU`, multimodal input support detection, relocated chat and CLI helpers, KV cache planning imports, rejection sampler arguments, block-table kernel block splitting, `get_kv_connector_output` for asynchronous runner output, checkpoint lifecycle methods on the multi-model engine client, and per-layer NIXL region pairing in `register_kv_caches`. ([#1806](https://github.com/vllm-project/vllm-gaudi/pull/1806), [#1810](https://github.com/vllm-project/vllm-gaudi/pull/1810), [#1880](https://github.com/vllm-project/vllm-gaudi/pull/1880), [#1900](https://github.com/vllm-project/vllm-gaudi/pull/1900), [#1910](https://github.com/vllm-project/vllm-gaudi/pull/1910), [#1914](https://github.com/vllm-project/vllm-gaudi/pull/1914), [#1927](https://github.com/vllm-project/vllm-gaudi/pull/1927), [#1932](https://github.com/vllm-project/vllm-gaudi/pull/1932), [#1941](https://github.com/vllm-project/vllm-gaudi/pull/1941))
+- Tracked upstream vLLM changes: MoE router factory `skip_padding` arguments, offloading-connector recency tracking, read-only executor `is_sleeping`, `apply_lora_full_linear` on `PunicaWrapperHPU`, multimodal input support detection, relocated chat and CLI helpers, KV cache planning imports, rejection sampler arguments, block-table kernel block splitting, and `get_kv_connector_output` for asynchronous runner output. ([#1806](https://github.com/vllm-project/vllm-gaudi/pull/1806), [#1810](https://github.com/vllm-project/vllm-gaudi/pull/1810), [#1880](https://github.com/vllm-project/vllm-gaudi/pull/1880), [#1900](https://github.com/vllm-project/vllm-gaudi/pull/1900), [#1910](https://github.com/vllm-project/vllm-gaudi/pull/1910), [#1914](https://github.com/vllm-project/vllm-gaudi/pull/1914), [#1927](https://github.com/vllm-project/vllm-gaudi/pull/1927))
 - Fixed the multimodal warmup fallback after upstream moved `get_dummy_mm_inputs` to the multimodal processor. ([#1878](https://github.com/vllm-project/vllm-gaudi/pull/1878))
 - Restored the split Mamba prefill graph for Granite 4.0-H through the `VLLM_MAMBA_SPLIT_PREFILL_GRAPH` environment variable, enabled by default for Granite 4.0-H. ([#1947](https://github.com/vllm-project/vllm-gaudi/pull/1947))
 
@@ -70,6 +70,7 @@ This release is based on [vLLM v0.33.0](https://github.com/vllm-project/vllm/rel
 - Released host memory on worker shutdown and added a host-memory guard for sleep mode (`VLLM_GAUDI_SLEEP_HOST_RESERVE_MB`, `VLLM_GAUDI_SKIP_SLEEP_HOST_GUARD`), preventing host OOM in multi-model swap flows. ([#1844](https://github.com/vllm-project/vllm-gaudi/pull/1844))
 - Built NIXL 1.5.0 in `install_nixl.py`, as required by upstream vLLM for KV transfer. ([#1900](https://github.com/vllm-project/vllm-gaudi/pull/1900))
 - Fixed the text serving benchmarks after the upstream removal of the `sonnet` dataset. ([#1901](https://github.com/vllm-project/vllm-gaudi/pull/1901))
+- Moved the Ubuntu Dockerfiles, the CI Dockerfile and the documentation to the Intel® Gaudi® images on Docker Hub (`intel/gaudi-pytorch-installer`, `intel/gaudi-vllm`) with pinned tags instead of `latest`, moved the RHEL UBI Dockerfiles to the `repositories.intel.com/gaudisw` package repository, and added OSPDT image labels to the vLLM Dockerfiles. ([#2053](https://github.com/vllm-project/vllm-gaudi/pull/2053))
 - Moved the PyTorch CI HUD benchmark Dockerfile to the Intel® Gaudi® PyTorch image on Docker Hub (Intel® Gaudi® Software 1.24.3-268, PyTorch 2.14.1). ([#2054](https://github.com/vllm-project/vllm-gaudi/pull/2054))
 - Updated the CI base image to Intel® Gaudi® Software 1.24.2 with PyTorch 2.13.0 and removed the LongBench FSDPA slicing lazy-mode CI jobs. ([#1861](https://github.com/vllm-project/vllm-gaudi/pull/1861), [#1862](https://github.com/vllm-project/vllm-gaudi/pull/1862), [#1869](https://github.com/vllm-project/vllm-gaudi/pull/1869), [#1937](https://github.com/vllm-project/vllm-gaudi/pull/1937))
 - Updated GitHub Actions: `actions/download-artifact` 8.0.2, `actions/upload-artifact` 7.0.2, `actions/setup-python` 7.1.0, `github/codeql-action/upload-sarif` 4.39.3, `ossf/scorecard-action` 2.5.0, and `sigstore/cosign-installer` 4.1.3. ([#1885](https://github.com/vllm-project/vllm-gaudi/pull/1885), [#1886](https://github.com/vllm-project/vllm-gaudi/pull/1886), [#1888](https://github.com/vllm-project/vllm-gaudi/pull/1888), [#1889](https://github.com/vllm-project/vllm-gaudi/pull/1889), [#1905](https://github.com/vllm-project/vllm-gaudi/pull/1905), [#1936](https://github.com/vllm-project/vllm-gaudi/pull/1936), [#1981](https://github.com/vllm-project/vllm-gaudi/pull/1981), [#1982](https://github.com/vllm-project/vllm-gaudi/pull/1982))
@@ -95,6 +96,7 @@ This release is based on [vLLM v0.33.0](https://github.com/vllm-project/vllm/rel
 - Intel® Gaudi® 2 is no longer supported. The last release that supports Intel® Gaudi® 2 is v0.30.0 on Intel® Gaudi® Software v1.24.2.
 - The HPU Seed-OSS model override was removed after upstream vLLM removed the module it extended. ([#1880](https://github.com/vllm-project/vllm-gaudi/pull/1880))
 - NIXL-based KV transfer requires NIXL 1.5.0 or later. The libfabric (OFI) prefill/decode disaggregation path is not validated in this release until an OFI-enabled NIXL 1.5 build is available. ([#1900](https://github.com/vllm-project/vllm-gaudi/pull/1900))
+- The Ubuntu Dockerfiles use the Docker Hub tag scheme `<VERSION>-<REVISION>-pt<fork|upstream>-<PT_VERSION>-<BASE_NAME>[-python3.11]`. The `TORCH_TYPE_SUFFIX` and `REPO_TYPE` build arguments are replaced by `TORCH_TYPE` (`fork` or `upstream`), and the Python 3.11 suffix is now `-python3.11`. ([#2053](https://github.com/vllm-project/vllm-gaudi/pull/2053))
 
 ---
 
@@ -103,6 +105,7 @@ This release is based on [vLLM v0.33.0](https://github.com/vllm-project/vllm/rel
 | PR | Title | Author |
 | --- | --- | --- |
 | [#2054](https://github.com/vllm-project/vllm-gaudi/pull/2054) | Move PyTorch CI HUD Dockerfile to Docker Hub Gaudi image | @iboiko-habana |
+| [#2053](https://github.com/vllm-project/vllm-gaudi/pull/2053) | Use Docker Hub Gaudi images and add OSPDT labels | @iboiko-habana |
 | [#2051](https://github.com/vllm-project/vllm-gaudi/pull/2051) | [v0.33.0] docs: remove Intel Gaudi 2 support (#2033) | @iboiko-habana |
 | [#2000](https://github.com/vllm-project/vllm-gaudi/pull/2000) | Restore FP32 matmul Gemma4 vision RoPE on HPU (fix transformers 5.19 OmniDocBench regression) | @slokesha |
 | [#1994](https://github.com/vllm-project/vllm-gaudi/pull/1994) | Fix BF16 rounding in HPU device image normalization | @shepark |
@@ -127,8 +130,6 @@ This release is based on [vLLM v0.33.0](https://github.com/vllm-project/vllm/rel
 | [#1935](https://github.com/vllm-project/vllm-gaudi/pull/1935) | Update transformers requirement from <5.20 to <5.21 | @dependabot[bot] |
 | [#1934](https://github.com/vllm-project/vllm-gaudi/pull/1934) | Update kaldi-native-fbank requirement from >=1.22.3 to >=1.22.4 | @dependabot[bot] |
 | [#1933](https://github.com/vllm-project/vllm-gaudi/pull/1933) | Update fastapi requirement from <0.147 to <0.163 | @dependabot[bot] |
-| [#1941](https://github.com/vllm-project/vllm-gaudi/pull/1941) | [FIX_FOR_VLLM_CUSTOM=5d55ef1590c92213e3893dc8e8712f7f2e0bc508] advertise region layers, drop touch assertion | @pawel-olejniczak |
-| [#1932](https://github.com/vllm-project/vllm-gaudi/pull/1932) | [FIX_FOR_VLLM_CUSTOM=803bc13cf95d4f30a7184083a5d4423cfdcd03dd] Implement checkpoint methods in multi-model client | @iboiko-habana |
 | [#1911](https://github.com/vllm-project/vllm-gaudi/pull/1911) | Build the selective sampling metadata without synchronous copies on HPU | @rsmyrek |
 | [#1927](https://github.com/vllm-project/vllm-gaudi/pull/1927) | [FIX_FOR_VLLM_CUSTOM=1fd6337e22243f40bf4b1cd307c68faf150aaf7d] Fix KV cache tests for upstream global cache groups API | @iboiko-habana |
 | [#1915](https://github.com/vllm-project/vllm-gaudi/pull/1915) | Fix zeroed conv state in HPU graph for Granite 4.0-H | @rsmyrek |
