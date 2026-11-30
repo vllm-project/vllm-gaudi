@@ -8,12 +8,12 @@
 # Parameterize base image components
 # Tag scheme: <VERSION>-<REVISION>-pt<TORCH_TYPE>-<PT_VERSION>-<BASE_NAME><NON_DEFAULT_PYTHON_VERSION_SUFFIX>
 ARG DOCKER_URL=intel/gaudi-pytorch-installer
-ARG VERSION=1.24.2
-ARG REVISION=481
+ARG VERSION=1.24.3
+ARG REVISION=268
 ARG BASE_NAME=ubuntu24.04
 # Set NON_DEFAULT_PYTHON_VERSION_SUFFIX to '-python3.11' if BASE_NAME is 'ubuntu22.04', otherwise leave empty
 ARG NON_DEFAULT_PYTHON_VERSION_SUFFIX
-ARG PT_VERSION=2.13.0
+ARG PT_VERSION=2.14.1
 # Set TORCH_TYPE to 'upstream' for upstream PyTorch, 'fork' for the Intel Gaudi PyTorch fork
 ARG TORCH_TYPE=fork
 
