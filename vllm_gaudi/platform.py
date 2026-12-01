@@ -483,6 +483,10 @@ class HpuPlatform(Platform):
         # vllm_gaudi/models.
         if _uses_transformers_backend(model_config):
             unsupported.append(_transformers_backend_refusal(model_config))
+        # PaddleOCR-VL is native at the top level but builds its language model as TransformersForCausalLM
+        # (vLLM PR #69087), which the check above cannot see.
+        if getattr(model_config, "architecture", None) == "PaddleOCRVLForConditionalGeneration":
+            unsupported.append("PaddleOCR-VL (its language model runs on the Transformers modeling backend)")
         # Its block-bidirectional PrefixLM mask is built only by the Model Runner V2 model state (vLLM PR #63114);
         # the HPU runner would serve it with causal attention.
         if getattr(model_config, "architecture", None) == "Qwen3_5ForSlotDecision":

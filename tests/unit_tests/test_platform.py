@@ -795,3 +795,9 @@ def test_native_model_passes_transformers_backend_check(tmp_path, config_name, a
                                      _tiny_hf_config(getattr(transformers, config_name), architecture, **overrides))
     assert not vllm_config.model_config.using_transformers_backend()
     _run_check_and_update_config(vllm_config)
+
+
+def test_paddleocr_vl_is_refused_at_startup():
+    """Its top-level class is native, so only the explicit check sees the backend language model."""
+    _assert_refused_at_startup("PaddleOCR-VL (its language model runs on the Transformers modeling backend)",
+                               lambda c: setattr(c.model_config, "architecture", "PaddleOCRVLForConditionalGeneration"))
