@@ -9093,6 +9093,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # positional arg to NgramProposer.propose(). Pass the statically
         # configured count to match the new signature.
         num_speculative_tokens = self.speculative_config.num_speculative_tokens
+        # The drafter keeps max_num_seqs rows of results, but the warmup batch grows to the largest decode bucket,
+        # which can be larger. Its numba kernel does not check bounds, so grow the rows before it writes past them.
+        drafter = self.drafter
+        num_rows = len(sampled_token_ids)
+        if num_rows > drafter.valid_ngram_num_drafts.shape[0]:
+            drafter.valid_ngram_draft = np.zeros((num_rows, drafter.k), dtype=np.int32)
+            drafter.valid_ngram_num_drafts = np.zeros(num_rows, dtype=np.int32)
         draft_token_ids = self.drafter.propose(
             num_speculative_tokens,
             sampled_token_ids,
