@@ -6048,6 +6048,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             else:
                 sampled_token_ids = torch.empty((0, 1), dtype=torch.int32, device=self.device)
 
+        # Before the previous step's rows are replaced below: they tell which requests verified device drafts.
+        device_draft_req_ids = (self.input_batch.prev_req_id_to_index or {}) if (
+            self.use_async_spec_decode and self._async_spec_draft_token_ids is not None) else {}
+        num_drafts_per_req = self._spec_decode_draft_counts(scheduler_output.scheduled_spec_decode_tokens,
+                                                            self.input_batch.req_ids, num_decodes, device_draft_req_ids)
+
         # Copy some objects so they don't get modified after returning.
         # This is important when using async scheduling.
         req_ids_output_copy = self.input_batch.req_ids.copy()
@@ -6218,7 +6224,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     finished_sending=finished_sending,
                     finished_recving=finished_recving,
                     invalid_block_ids=invalid_block_ids,
-                ))
+                ),
+                num_drafted_tokens_per_req=num_drafts_per_req,
+                num_verified_tokens_per_req=num_drafts_per_req)
             async_output = AsyncHPUModelRunnerOutput(
                 model_runner_output=model_runner_output,
                 sampled_token_ids=sampled_token_ids,
@@ -6251,7 +6259,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 finished_sending=finished_sending,
                 finished_recving=finished_recving,
                 invalid_block_ids=invalid_block_ids,
-            ))
+            ),
+            num_drafted_tokens_per_req=num_drafts_per_req,
+            num_verified_tokens_per_req=num_drafts_per_req)
         if has_kv_transfer_group():
             get_kv_transfer_group().clear_connector_metadata()
 
@@ -6276,6 +6286,35 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             KVConnectorOutput(finished_sending=finished_sending,
                               finished_recving=finished_recving,
                               invalid_block_ids=invalid_block_ids))
+
+    @staticmethod
+    def _spec_decode_draft_counts(scheduled_spec_decode_tokens: Mapping[str, list[int]], req_ids: list[str],
+                                  num_decodes: int, device_draft_req_ids: Mapping[str, int]) -> Optional[list[int]]:
+        """Per row of req_ids, the drafts verified with a real id, reported as drafted and verified.
+
+        None in a step without drafts. Only decode rows verify drafts: a
+        prefill row samples after its last real token. A -1 marks a slot with
+        no draft (an empty ngram proposal, an async placeholder) and is always
+        rejected, so it is not counted. Under async speculative decoding the
+        requests in device_draft_req_ids verified the previous step's device
+        drafts in every slot (_scatter_async_spec_input_ids).
+
+        Unlike upstream, drafted is not what the drafter proposed: when the
+        scheduler trims the drafts (token budget, grammar), both counts are the
+        scheduled real drafts, so the acceptance rate is higher than upstream's.
+        """
+        if not scheduled_spec_decode_tokens:
+            return None
+        counts = []
+        for i, req_id in enumerate(req_ids):
+            draft_token_ids = scheduled_spec_decode_tokens.get(req_id, ())
+            if i >= num_decodes:
+                counts.append(0)
+            elif req_id in device_draft_req_ids:
+                counts.append(len(draft_token_ids))
+            else:
+                counts.append(sum(token_id != PLACEHOLDER_TOKEN_ID for token_id in draft_token_ids))
+        return counts
 
     def _uses_mamba2_spec_decode(self) -> bool:
         """Whether decode steps verify draft tokens through Mamba2 layers."""
