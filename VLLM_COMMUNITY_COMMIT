@@ -1,4 +1,4 @@
-ef85c05f93155ca3f50faae447fb42b3f1e3145a
+08c86d27333cce0d8ac73c587e562394bf1ae0be
 # vllm-gaudi compatibility pinning:
 #   The vllm-gaudi plugin is installed on top of the vllm upstream checkout used by this CI job.
 #   When upstream vllm changes its API, the plugin may break before it has been updated.
