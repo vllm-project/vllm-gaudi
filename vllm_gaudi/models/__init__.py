@@ -85,6 +85,8 @@ def register_model():
     # Same for Qwen2 (vllm-project/vllm#66821), through upstream's native Qwen3 model.
     ModelRegistry.register_model("Qwen2ForCausalLM", "vllm_gaudi.models.qwen2:HpuQwen2ForCausalLM")
     ModelRegistry.register_model("Qwen2Model", "vllm_gaudi.models.qwen2:HpuQwen2ForCausalLM")
+    # Same for Qwen2-MoE (vllm-project/vllm#66827), through the HPU Qwen3-MoE model.
+    ModelRegistry.register_model("Qwen2MoeForCausalLM", "vllm_gaudi.models.qwen2_moe:HpuQwen2MoeForCausalLM")
     # Same for Llama (vllm-project/vllm#66547), whose native class upstream still ships; it also dropped the
     # LLaMAForCausalLM alias. InternLM3 and IQuestCoder used that class too until vllm-project/vllm#66416.
     for arch in ("LlamaForCausalLM", "LLaMAForCausalLM", "LlamaModel", "MistralModel", "InternLM3ForCausalLM",

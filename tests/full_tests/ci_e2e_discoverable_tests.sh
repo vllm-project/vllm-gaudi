@@ -38,6 +38,13 @@ _run_basic_load_generate_test() {
     echo "✅ Test with basic model passed."
 }
 
+# Qwen2-MoE: upstream serves it on the Transformers backend; the plugin builds it with the HPU Qwen3-MoE model
+_run_qwen2_moe_load_generate_test() {
+    echo "➡️ Testing Qwen1.5-MoE-A2.7B..."
+    VLLM_SKIP_WARMUP=true python -u "${VLLM_GAUDI_PREFIX}/tests/full_tests/generate.py" --model Qwen/Qwen1.5-MoE-A2.7B
+    echo "✅ Test with Qwen1.5-MoE-A2.7B passed."
+}
+
 # Tensor parallel size 2
 _run_tp2_load_generate_test() {
     echo "➡️ Testing tensor parallel size 2 with vllm-hpu plugin v1..."
@@ -641,7 +648,8 @@ run_load_generate_a_parallel() {
         _run_llama3_70b_inc_dynamic_quant_load_generate_test 1 \
         _run_gptq_load_generate_test 1 \
         _run_deepseek_v2_inc_load_generate_test 1 \
-        _run_qwen2_5_vl_load_generate_test 1
+        _run_qwen2_5_vl_load_generate_test 1 \
+        _run_qwen2_moe_load_generate_test 1
 }
 
 # Load and generate, single-card tests (1 card each)
