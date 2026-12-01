@@ -28,7 +28,7 @@ def register_model():
     # from and now serves both architectures through the Transformers modeling
     # backend. The override only added .contiguous() on the qk-norm reshape
     # views of the deleted HunYuanAttention, so it has nothing left to
-    # specialize.
+    # specialize. The platform refuses the Transformers backend at startup.
 
     from vllm_gaudi.models.minimax_m2 import HpuMiniMaxM2ForCausalLM  # noqa: F401
     ModelRegistry.register_model("MiniMaxM2ForCausalLM", "vllm_gaudi.models.minimax_m2:HpuMiniMaxM2ForCausalLM")
@@ -54,6 +54,7 @@ def register_model():
     # SeedOssForCausalLM is intentionally not overridden: upstream vLLM (#59701)
     # deleted vllm.model_executor.models.seed_oss and now serves it through the
     # Transformers modeling backend. Our subclass added nothing on top of it.
+    # The platform refuses the Transformers backend at startup.
 
     from vllm_gaudi.models.qwen3_moe import HpuQwen3MoeForCausalLM  # noqa: F401
     ModelRegistry.register_model("Qwen3MoeForCausalLM", "vllm_gaudi.models.qwen3_moe:HpuQwen3MoeForCausalLM")

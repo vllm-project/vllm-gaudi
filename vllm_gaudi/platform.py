@@ -72,6 +72,28 @@ def is_qwen3_5_hybrid_model(model_config: Optional[ModelConfig]) -> bool:
     return any(arch in QWEN3_5_HYBRID_ARCHS for arch in architectures)
 
 
+def _uses_transformers_backend(model_config) -> bool:
+    """Whether vLLM resolved the model to a Transformers modeling backend class.
+
+    Checks the class vLLM resolved rather than ModelConfig.using_transformers_backend(): that compares against the
+    class name it expects from is_moe and the runner, so it says no for MoE-mapped architectures with a dense config
+    and for pooling or classifier checkpoints built from TransformersForCausalLM through the adapters.
+    """
+    from vllm.model_executor.models.registry import _TRANSFORMERS_BACKEND_MODELS
+
+    model_info = getattr(model_config, "_model_info", None)
+    return getattr(model_info, "architecture", None) in _TRANSFORMERS_BACKEND_MODELS
+
+
+def _transformers_backend_refusal(model_config) -> str:
+    archs = ", ".join(getattr(model_config.hf_config, "architectures", None) or [model_config.architecture])
+    if model_config.model_impl == "transformers":
+        how = "requested with --model-impl transformers"
+    else:
+        how = "no native HPU model"
+    return f"the Transformers modeling backend, which vLLM uses for {model_config.model} ({archs}; {how})"
+
+
 class HpuPlatform(Platform):
     _enum = PlatformEnum.OOT
     device_name: str = "hpu"
@@ -456,6 +478,11 @@ class HpuPlatform(Platform):
             unsupported.append("batch-sharded sampling")
         if getattr(model_config, "architecture", None) in ("Step5ForCausalLM", "Step5ForConditionalGeneration"):
             unsupported.append("Step5")
+        # The Transformers backend's attention adapter assumes flattened tokens and fails in warmup on the HPU
+        # [batch, seq] layout. Architectures upstream moved there that HPU serves get a native class in
+        # vllm_gaudi/models.
+        if _uses_transformers_backend(model_config):
+            unsupported.append(_transformers_backend_refusal(model_config))
         # Its block-bidirectional PrefixLM mask is built only by the Model Runner V2 model state (vLLM PR #63114);
         # the HPU runner would serve it with causal attention.
         if getattr(model_config, "architecture", None) == "Qwen3_5ForSlotDecision":
