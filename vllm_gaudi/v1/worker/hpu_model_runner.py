@@ -2845,7 +2845,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             req_state = self.requests[req_id]
             req_index = removed_req_indices.pop() if removed_req_indices else None
             req_index = self.input_batch.add_request(req_state, req_index)
-            # A request re-added after a skipped step can have drafts; a new one has none.
+            # A request re-added after a skipped step can have drafts, and so can a new one with one token left
+            # to compute, which the scheduler pads to 1 + K tokens with -1 drafts.
             self._write_scheduled_spec_tokens(req_id, req_index, scheduler_output)
 
         # Allocate GDN compact base-slots for newly added requests.

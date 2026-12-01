@@ -646,6 +646,34 @@ def test_update_states_readded_request_gets_its_drafts_in_a_reused_row(model_run
     assert batch.num_tokens[row] == 6
 
 
+def test_new_request_padded_with_placeholder_drafts_samples_its_last_token(model_runner, dist_init):
+    """The scheduler pads a new request with one token left to compute (prompt cached up to its last token, resumed
+    request) to 1 + K tokens with -1 drafts. It samples after its last real token, not after the placeholders."""
+    req_id = "req_0"
+    model_runner.use_async_scheduling = False
+    new_req = NewRequestData(req_id=req_id,
+                             prompt_token_ids=[1, 2, 3, 4, 5],
+                             mm_features=[],
+                             sampling_params=SamplingParams(),
+                             pooling_params=None,
+                             block_ids=([0], ),
+                             num_computed_tokens=4,
+                             lora_request=None,
+                             prefill_token_ids=[1, 2, 3, 4, 5])
+    model_runner._update_states(
+        _empty_step(scheduled_new_reqs=[new_req],
+                    num_scheduled_tokens={req_id: 3},
+                    total_num_scheduled_tokens=3,
+                    scheduled_spec_decode_tokens={req_id: [-1, -1]}))
+    batch = model_runner.input_batch
+    row = batch.req_id_to_index[req_id]
+    assert batch.num_tokens[row] == batch.num_tokens_no_spec[row] + 2
+    assert batch.token_ids_cpu[row, 4:7].tolist() == [5, -1, -1]
+    contents, _ = model_runner._extract_prefill_batch_contents(1, 0, [3])
+    # Scheduled positions 0, 1, 2 are the last prompt token and the two placeholders.
+    assert [c.logits_positions for c in contents if c.req_ids] == [[[0]]]
+
+
 def test_update_states_kv_load_failure_drops_discarded_output(model_runner, dist_init, monkeypatch):
     """A sync KV-load failure rolls the request back and the scheduler discards the token the failed step sampled.
     The runner drops it too, and the chunked recompute samples once, at the end of its last chunk."""
