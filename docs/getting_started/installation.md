@@ -17,7 +17,7 @@ This guide explains how to run vLLM Hardware Plugin for Intel Gaudi from source 
 Before you start, ensure that your environment meets the following requirements:
 
 - Python 3.10
-- Intel® Gaudi® 2 or 3 AI accelerator
+- Intel® Gaudi® 3 AI accelerator
 - Intel® Gaudi® software version {{ VERSION }} or later
 
 Additionally, ensure that the Gaudi execution environment is properly set up. If
@@ -63,9 +63,9 @@ The Dockerfile supports the following build arguments:
 
 | Build argument | Default value | Description |
 |----------------|---------------|-------------|
-| `ARTIFACTORY_URL` | `vault.habana.ai` | Intel Gaudi software repository URL. |
+| `ARTIFACTORY_URL` | `repositories.intel.com/gaudisw` | Intel Gaudi software repository URL. |
 | `SYNAPSE_VERSION` | `{{ VERSION }}` | Intel Gaudi software suite version. |
-| `SYNAPSE_REVISION` | `32` | Specific revision of the software suite. |
+| `SYNAPSE_REVISION` | `{{ SYNAPSE_REVISION }}` | Specific revision of the software suite. |
 | `BASE_NAME` | `rhel9.6` | Base RHEL UBI image version. |
 | `PT_VERSION` | `{{ PT_VERSION }}` | PyTorch version. |
 | `TORCH_TYPE` | `upstream` | PyTorch distribution type. |
@@ -76,7 +76,7 @@ To override build arguments, use the `--build-arg` flag, as in this example:
 
         $ docker build -f .cd/Dockerfile.rhel.ubi.vllm -t vllm-gaudi:ubi \
                 --build-arg SYNAPSE_VERSION={{ VERSION }} \
-                --build-arg SYNAPSE_REVISION=32 \
+                --build-arg SYNAPSE_REVISION={{ SYNAPSE_REVISION }} \
                 --build-arg PT_VERSION={{ PT_VERSION }} \
                 --build-arg TORCH_TYPE=upstream \
                 --build-arg VLLM_GAUDI_COMMIT=main \
@@ -102,10 +102,10 @@ There are two ways to install vLLM Hardware Plugin for Intel Gaudi from source: 
   
     For more information about verification, see [System Verification and Final Tests](https://docs.habana.ai/en/latest/Installation_Guide/System_Verification_and_Final_Tests.html).
 
-2. Run the latest Docker image from the Intel Gaudi vault as in the following code sample. Make sure to provide your versions of vLLM Hardware Plugin for Intel Gaudi, operating system, and PyTorch. Ensure that these versions are supported, according to the [Support Matrix](https://docs.habana.ai/en/latest/Support_Matrix/Support_Matrix.html).
+2. Run the Intel Gaudi PyTorch Docker image from [Docker Hub](https://hub.docker.com/r/intel/gaudi-pytorch-installer/tags) as in the following code sample. Make sure to provide your versions of the Intel Gaudi software, operating system, and PyTorch. Ensure that these versions are supported, according to the [Support Matrix](https://docs.habana.ai/en/latest/Support_Matrix/Support_Matrix.html).
   
-        docker pull vault.habana.ai/gaudi-docker/{{ VERSION }}/ubuntu24.04/habanalabs/pytorch-upstream-installer-{{ PT_VERSION }}:latest
-        docker run -it --runtime=habana -e HABANA_VISIBLE_DEVICES=all -e OMPI_MCA_btl_vader_single_copy_mechanism=none --cap-add=sys_nice --net=host --ipc=host vault.habana.ai/gaudi-docker/{{ VERSION }}/ubuntu24.04/habanalabs/pytorch-upstream-installer-{{ PT_VERSION }}:latest
+        docker pull intel/gaudi-pytorch-installer:{{ VERSION }}-{{ SYNAPSE_REVISION }}-ptupstream-{{ PT_VERSION }}-ubuntu24.04
+        docker run -it --runtime=habana -e HABANA_VISIBLE_DEVICES=all -e OMPI_MCA_btl_vader_single_copy_mechanism=none --cap-add=sys_nice --net=host --ipc=host intel/gaudi-pytorch-installer:{{ VERSION }}-{{ SYNAPSE_REVISION }}-ptupstream-{{ PT_VERSION }}-ubuntu24.04
   
     For more information, see the [Intel Gaudi documentation](https://docs.habana.ai/en/latest/Installation_Guide/Bare_Metal_Fresh_OS.html#pull-prebuilt-containers).
   

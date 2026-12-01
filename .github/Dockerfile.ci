@@ -9,7 +9,7 @@
 
 ARG PT_VERSION=2.13.0
 ARG TORCHAUDIO_VERSION=2.11.0
-ARG BASE_IMAGE=vault.habana.ai/gaudi-docker/1.24.2/ubuntu24.04/habanalabs/pytorch-upstream-installer-${PT_VERSION}:latest
+ARG BASE_IMAGE=intel/gaudi-pytorch-installer:1.24.2-481-ptupstream-${PT_VERSION}-ubuntu24.04
 FROM ${BASE_IMAGE}
 
 ARG VLLM_COMMIT_ARG

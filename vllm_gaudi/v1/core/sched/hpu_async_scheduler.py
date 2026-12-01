@@ -5,8 +5,11 @@ from functools import cached_property
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.request import Request, RequestStatus
 
+import vllm_gaudi.envs as gaudi_envs
+from vllm_gaudi.v1.core.sched.hpu_scheduler import HPUScheduler
 
-class HPUAsyncScheduler(AsyncScheduler):
+
+class HPUAsyncScheduler(HPUScheduler, AsyncScheduler):
 
     def schedule(self, throttle_prefills: bool = False):
         """HPU override: fix stale cached-token accounting after preemption.
@@ -31,6 +34,7 @@ class HPUAsyncScheduler(AsyncScheduler):
                 upstream by vllm-project/vllm#44558, which made EngineCore call
                 ``schedule(self._should_throttle_prefills())`` positionally.
         """
+        self._step_prefill_req_ids: set[str] = set()
         output = super().schedule(throttle_prefills)
         for request in self.running:
             # vLLM Request no longer exposes num_cached_tokens on newer
@@ -39,6 +43,40 @@ class HPUAsyncScheduler(AsyncScheduler):
                     and request.num_cached_tokens < request.num_external_computed_tokens):
                 request.num_cached_tokens = request.num_computed_tokens
         return output
+
+    @cached_property
+    def _min_prefill_chunk(self) -> int:
+        """``VLLM_HPU_MIN_PREFILL_CHUNK``: smallest first chunk of a new prefill
+        that may join a step already carrying another prefill (0 = off)."""
+        value = gaudi_envs.VLLM_HPU_MIN_PREFILL_CHUNK.strip()
+        if not value:
+            return 0
+        try:
+            return max(int(value), 0)
+        except ValueError:
+            return 0
+
+    def _reserve_prefill_lookahead(self, request: Request, num_computed_tokens: int, num_new_tokens: int) -> int:
+        """HPU override: with ``VLLM_HPU_MIN_PREFILL_CHUNK`` set, defer a waiting
+        request whose first chunk would be smaller than
+        min(threshold, remaining tokens) while another prefill is in the step.
+
+        The HPU runner executes each prefill of a hybrid model as a separate
+        pass, so a small head chunk in the leftover budget costs a full extra
+        pass. Returning 0 makes the base scheduler requeue the request for the
+        next step. Running requests and lone prefills are never deferred.
+        """
+        num_new_tokens = super()._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
+        min_chunk = self._min_prefill_chunk
+        if min_chunk == 0 or num_new_tokens == 0:
+            return num_new_tokens
+        remaining = request.num_tokens - num_computed_tokens
+        if (request.status != RequestStatus.RUNNING and num_new_tokens < min(min_chunk, remaining)
+                and any(r.request_id in self._step_prefill_req_ids for r in self.running)):
+            return 0
+        if remaining > 1:
+            self._step_prefill_req_ids.add(request.request_id)
+        return num_new_tokens
 
     def _update_requests_with_invalid_blocks(
         self,
@@ -49,16 +87,20 @@ class HPUAsyncScheduler(AsyncScheduler):
     ) -> tuple[set[str], int, set[int]]:
         """HPU override: clamp num_external_computed_tokens to 0 instead of
         allowing it to go negative when OOM-invalidated blocks span both
-        externally-computed and locally-computed token ranges.
+        externally-computed and locally-computed token ranges, and roll a
+        running request back consistently while later steps are in flight.
 
         NOTE: This is a near-verbatim copy of the upstream
-        ``vllm.v1.core.sched.async_scheduler.AsyncScheduler
-        ._update_requests_with_invalid_blocks``. The only functional delta is
-        the ``max(0, ...)`` clamp on ``request.num_external_computed_tokens``
-        below (search for "HPU delta"). Keep this method in sync with
-        upstream when that routine evolves (hybrid memory allocator support,
-        new connector types, etc.). An upstream issue tracking the negative
-        clamp should be filed against vllm-project/vllm.
+        ``vllm.v1.core.sched.scheduler.Scheduler
+        ._update_requests_with_invalid_blocks``. The functional deltas are
+        the ``max(0, ...)`` clamp on ``request.num_external_computed_tokens``,
+        the computed-token frontier (its WAITING_FOR_REMOTE_KVS and
+        ``num_cached_tokens`` branches, and the in-flight steps of running
+        requests) and the rollback of running requests (search for "HPU
+        delta"). Keep this method in sync with upstream when that routine
+        evolves (hybrid memory allocator support, new connector types, etc.).
+        An upstream issue tracking the negative clamp should be filed against
+        vllm-project/vllm.
         """
         affected_req_ids: set[str] = set()
         total_affected_tokens = 0
@@ -73,11 +115,14 @@ class HPUAsyncScheduler(AsyncScheduler):
             if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 req_num_computed_tokens = (request.num_computed_tokens - num_scheduled_tokens.get(req_id, 0) if req_id
                                            in self.failed_recving_kv_req_ids else len(req_block_ids) * self.block_size)
+            elif hasattr(request, "num_cached_tokens"):
+                req_num_computed_tokens = request.num_cached_tokens
             else:
-                # vLLM removed Request.num_cached_tokens in newer branches.
-                # Fall back to upstream-equivalent computed-token accounting.
-                req_num_computed_tokens = (request.num_cached_tokens if hasattr(request, "num_cached_tokens") else
-                                           request.num_computed_tokens - num_scheduled_tokens.get(req_id, 0))
+                # HPU delta vs upstream: the tokens computed before the failed
+                # step. Upstream subtracts only that step's tokens, but under
+                # async scheduling num_computed_tokens also counts the steps
+                # scheduled after it, which are still in flight.
+                req_num_computed_tokens = request.num_computed_tokens - request.num_in_flight_tokens
 
             req_num_computed_blocks = (req_num_computed_tokens + self.block_size - 1) // self.block_size
             for idx, block_id in zip(range(req_num_computed_blocks), req_block_ids):
@@ -115,130 +160,22 @@ class HPUAsyncScheduler(AsyncScheduler):
                     total_affected_tokens += (request.num_computed_tokens - req_num_computed_tokens)
                     request.num_computed_tokens = req_num_computed_tokens
 
+                if request.status == RequestStatus.RUNNING:
+                    # HPU delta vs upstream: the steps in flight after the
+                    # failed one computed over the KV that failed to load. As
+                    # _handle_stopped_request does, drop their output and
+                    # placeholders, so that it is never delivered and
+                    # num_output_tokens counts only real outputs.
+                    request.spec_token_ids = []
+                    request.drop_stale_output = True
+                    request.num_stale_output_tokens = request.num_in_flight_tokens
+                    request.num_output_placeholders = 0
+                    request.num_output_placeholder_steps = 0
+
                 affected_req_ids.add(request.request_id)
+                self._refresh_queued_workload(request)
 
         return affected_req_ids, total_affected_tokens, blocks_to_evict
-
-    @cached_property
-    def _num_mamba_like_layers(self) -> int:
-        """Count of mamba-like layers, computed exactly as the model runner
-        does (see ``num_mamba_like_layers`` in hpu_model_runner.py).
-
-        Hybrid GDN / linear-attention models (e.g. Qwen3.5, Qwen3-Next) type
-        their layers "gdn_attention"/"linear_attention", so a "mamba"-only query
-        returns 0. Summing all three keeps this scheduler override in lock-step
-        with the runner; otherwise the override self-disables and the runner
-        asserts ``context_lens[0] % mamba_chunk_size == 0`` on an unaligned
-        value, killing every TP worker. Layer typing is fixed for the model's
-        lifetime, so this is cached (computed once per scheduler instance).
-        """
-        model_config = self.vllm_config.model_config
-        return sum(
-            model_config.get_num_layers_by_block_type(self.vllm_config.parallel_config, block_type)
-            for block_type in ("mamba", "gdn_attention", "linear_attention"))
-
-    @cached_property
-    def _align_to_mamba_block(self) -> bool:
-        """Qwen3.5 hybrid on non-compact GDN with prefix caching: in "align" mode an SSM
-        state is only checkpointed when a step ends on a state-block boundary.
-        """
-        from vllm_gaudi.platform import HpuPlatform, is_qwen3_5_hybrid_model
-        if not self.vllm_config.cache_config.enable_prefix_caching:
-            return False
-        if not is_qwen3_5_hybrid_model(self.vllm_config.model_config):
-            return False
-        return not HpuPlatform._compact_gdn_active(self.vllm_config)
-
-    @cached_property
-    def _mamba_state_block_size(self) -> int:
-        """Tokens per mamba state slot, from MambaSpec in the KV cache config.
-
-        Not cache_config.block_size: for these models that is reset to the 128-token HPU
-        kernel block, so it is not the state grid (upstream's splitter uses it and would
-        align to 128 here). 0 if the mamba groups disagree.
-        """
-        from vllm.v1.kv_cache_interface import MambaSpec
-        sizes = {
-            g.kv_cache_spec.block_size
-            for g in self.kv_cache_config.kv_cache_groups if isinstance(g.kv_cache_spec, MambaSpec)
-        }
-        return sizes.pop() if len(sizes) == 1 else 0
-
-    @cached_property
-    def _mamba_align_chunk_size(self) -> int:
-        """Chunk size to align chunked-prefill splits to, mirroring the runner's
-        fallback (see ``mamba_chunk_size`` in hpu_model_runner.py).
-
-        ``get_mamba_chunk_size()`` returns the Mamba1 default (2048) when the HF
-        config declares neither ``mamba_chunk_size`` nor ``chunk_size``, but the
-        runner falls back to 128 in that case. Aligning to 2048 would round
-        every sub-2048 partial prefill chunk down to 0.
-        """
-        model_config = self.vllm_config.model_config
-        hf_text_config = model_config.hf_text_config
-        chunk_size_is_explicit = (getattr(hf_text_config, "mamba_chunk_size", None) is not None
-                                  or getattr(hf_text_config, "chunk_size", None) is not None)
-        return model_config.get_mamba_chunk_size() if chunk_size_is_explicit else 128
-
-    def _mamba_block_aligned_split(
-        self,
-        request: Request,
-        num_new_tokens: int,
-        num_new_local_computed_tokens: int = 0,
-        num_external_computed_tokens: int = 0,
-    ) -> int:
-        """HPU override: align chunked-prefill splits to mamba_chunk_size.
-
-        The upstream implementation aligns to block_size (e.g. 768).  On HPU
-        the model runner requires context_lens to be a multiple of
-        mamba_chunk_size.  Since block_size must stay large for memory-layout
-        reasons, we substitute mamba_chunk_size here.
-
-        Both the layer count and the chunk size must match the model runner's
-        own logic exactly (see the cached properties above); a mismatch makes
-        the runner assert on an unaligned context_lens.
-
-        For Qwen3.5 hybrids on non-compact GDN with prefix caching
-        (``_align_to_mamba_block``), chunk ends are additionally placed on the
-        mamba state grid (``_mamba_state_block_size``), so the state slot a
-        step writes holds exactly the tokens its block hash claims.
-        """
-        chunk_size = self._mamba_align_chunk_size
-        num_mamba_layers = self._num_mamba_like_layers
-        if num_mamba_layers == 0 or not self.vllm_config.cache_config.enable_prefix_caching:
-            return super()._mamba_block_aligned_split(request, num_new_tokens, num_new_local_computed_tokens,
-                                                      num_external_computed_tokens)
-
-        num_computed_tokens = (request.num_computed_tokens + num_new_local_computed_tokens +
-                               num_external_computed_tokens)
-        prompt_end = max(request.num_prompt_tokens, request.num_tokens - 1)
-        block_size = self._mamba_state_block_size
-        if self._align_to_mamba_block and block_size > 0 and block_size % chunk_size == 0:
-            # Round the chunk end down to the state grid, so one chunk may cover several
-            # blocks, and stop at the prompt's last full block so its state stays cacheable.
-            end = num_computed_tokens + num_new_tokens
-            if end < prompt_end:
-                aligned = end // block_size * block_size
-                if aligned > num_computed_tokens:
-                    end = aligned
-                else:
-                    end = num_computed_tokens + num_new_tokens // chunk_size * chunk_size
-            # A chunk starting mid-block (after a sub-block chunk) must stop at the next
-            # boundary: running past it leaves that block holding the sub-block state,
-            # which is then hashed as covering the full block.
-            if num_computed_tokens < prompt_end and num_computed_tokens % block_size:
-                end = min(end, (num_computed_tokens // block_size + 1) * block_size)
-            last_cacheable = request.num_tokens - request.num_tokens % block_size
-            if num_computed_tokens < last_cacheable < end:
-                end = last_cacheable
-            return max(end - num_computed_tokens, 0)
-        if num_computed_tokens < prompt_end:
-            remaining = prompt_end - num_computed_tokens
-            if num_new_tokens < remaining:
-                # Partial prefill: round down so context_lens stays
-                # chunk_size-aligned after this step.
-                num_new_tokens = (num_new_tokens // chunk_size * chunk_size)
-        return num_new_tokens
 
     def _update_request_with_output(self, request: Request, new_token_ids: list[int],
                                     **kwargs) -> tuple[list[int], bool]:

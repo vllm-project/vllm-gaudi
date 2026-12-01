@@ -130,6 +130,9 @@ class MultiModelEngineClient(EngineClient):
     async def check_health(self) -> None:
         await self._engine.check_health()
 
+    async def check_health_generate(self, timeout_s: float) -> None:
+        await self._engine.check_health_generate(timeout_s)
+
     async def start_profile(self) -> None:
         await self._engine.start_profile()
 
@@ -148,14 +151,14 @@ class MultiModelEngineClient(EngineClient):
             reset_connector=reset_connector,
         )
 
-    async def sleep(self, level: int = 1, mode: str = "abort") -> None:
-        await self._engine.sleep(level=level, mode=mode)
+    async def sleep(self, level: int = 1, mode: str = "abort", reset_connector: bool = True) -> None:
+        await self._engine.sleep(level=level, mode=mode, reset_connector=reset_connector)
 
-    async def release_kv_cache_memory(self) -> None:
-        await self._engine.release_kv_cache_memory()
+    async def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
+        await self._engine.release_kv_cache_memory(reset_connector=reset_connector)
 
-    async def wake_up(self, tags: list[str] | None = None) -> None:
-        await self._engine.wake_up(tags=tags)
+    async def wake_up(self, tags: list[str] | None = None) -> bool:
+        return await self._engine.wake_up(tags=tags)
 
     async def notify_kv_transfer_request_rejected(
         self,
@@ -189,14 +192,9 @@ class MultiModelEngineClient(EngineClient):
         self,
         *,
         mode: str = "abort",
-        wait_for_inflight_requests: bool = False,
         clear_cache: bool = True,
     ) -> None:
-        await self._engine.pause_generation(
-            mode=mode,
-            wait_for_inflight_requests=wait_for_inflight_requests,
-            clear_cache=clear_cache,
-        )
+        await self._engine.pause_generation(mode=mode, clear_cache=clear_cache)
 
     async def resume_generation(self) -> None:
         await self._engine.resume_generation()
@@ -518,8 +516,10 @@ async def _init_multi_model_state(
     # Upstream vllm#50195 hoisted both of these out of init_generate_state into
     # the caller: default_chat_template_kwargs is now a required positional
     # argument (the helper folds --cohere-format into it), and the tool server
-    # is read from state.tool_server instead of being built there.
-    default_chat_template_kwargs = resolve_default_chat_template_kwargs(args)
+    # is read from state.tool_server instead of being built there. vllm#69468
+    # applies --cohere-format only when told the tokenizer mode is cohere.
+    default_chat_template_kwargs = resolve_default_chat_template_kwargs(
+        args, tokenizer_mode=state.vllm_config.model_config.tokenizer_mode)
     state.tool_server = await init_tool_server(args) if "generate" in supported_tasks else None
 
     # Upstream vllm#44285 split OpenAIServingRender into a thin entrypoint
@@ -558,6 +558,7 @@ async def _init_multi_model_state(
         chat_template_content_format=args.chat_template_content_format,
         default_chat_template_kwargs=default_chat_template_kwargs,
         trust_request_chat_template=args.trust_request_chat_template,
+        max_tokenize_tokens=args.max_tokenize_tokens,
     )
 
     if "generate" in supported_tasks:

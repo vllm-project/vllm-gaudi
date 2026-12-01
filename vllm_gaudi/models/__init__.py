@@ -77,10 +77,22 @@ def register_model():
     # Gaudi (e.g. StarCoder, granite-*-code).
     ModelRegistry.register_model("GPTBigCodeForCausalLM", "vllm_gaudi.models.gpt_bigcode:GPTBigCodeForCausalLM")
     ModelRegistry.register_model("Starcoder2ForCausalLM", "vllm_gaudi.models.starcoder2:Starcoder2ForCausalLM")
+    # Same for Phi3 (vllm-project/vllm#66559): the Transformers backend attention
+    # reshape assumes flattened tokens, so warmup fails on HPU's [batch, seq] layout.
+    ModelRegistry.register_model("Phi3ForCausalLM", "vllm_gaudi.models.phi3:Phi3ForCausalLM")
+    # Same for ERNIE 4.5 dense (vllm-project/vllm#69087).
+    ModelRegistry.register_model("Ernie4_5ForCausalLM", "vllm_gaudi.models.ernie45:Ernie4_5ForCausalLM")
+    # Same for Qwen2 (vllm-project/vllm#66821), through upstream's native Qwen3 model.
+    ModelRegistry.register_model("Qwen2ForCausalLM", "vllm_gaudi.models.qwen2:HpuQwen2ForCausalLM")
+    ModelRegistry.register_model("Qwen2Model", "vllm_gaudi.models.qwen2:HpuQwen2ForCausalLM")
+    # Same for Llama (vllm-project/vllm#66547), whose native class upstream still ships; it also dropped the
+    # LLaMAForCausalLM alias. InternLM3 and IQuestCoder used that class too until vllm-project/vllm#66416.
+    for arch in ("LlamaForCausalLM", "LLaMAForCausalLM", "LlamaModel", "MistralModel", "InternLM3ForCausalLM",
+                 "IQuestCoderForCausalLM"):
+        ModelRegistry.register_model(arch, "vllm.model_executor.models.llama:LlamaForCausalLM")
 
     import vllm_gaudi.models.gptoss_mxfp4  # noqa: F401
     import vllm_gaudi.models.qwen3_next  # noqa: F401
     import vllm_gaudi.models.qwen3_5  # noqa: F401
     import vllm_gaudi.models.kimi_k25_vit  # noqa: F401
     import vllm_gaudi.models.kimi_k25  # noqa: F401
-    import vllm_gaudi.models.gemma4_mm  # noqa: F401

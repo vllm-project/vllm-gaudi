@@ -15,6 +15,7 @@ import torch
 import torch.distributed
 import torch.nn as nn
 import habana_frameworks.torch as htorch
+import vllm.ir
 from vllm.tasks import SupportedTask
 from vllm_gaudi.extension.debug import init_debug_logger
 from vllm_gaudi.extension.defragmentation import OnlineDefragmenter
@@ -30,12 +31,14 @@ from vllm.distributed.kv_transfer import (
 )
 from vllm.distributed.parallel_state import get_pp_group, get_tp_group
 from vllm.utils.torch_utils import (STR_DTYPE_TO_TORCH_DTYPE, get_dtype_size, set_random_seed)
-from vllm.v1.kv_cache_interface import (FullAttentionSpec, KVCacheConfig, KVCacheSpec, MambaSpec)
+from vllm.v1.kv_cache_interface import (AttentionSpec, KVCacheConfig, KVCacheLayerConfig, MambaSpec)
 from vllm.v1.outputs import (DraftTokenIds, AsyncModelRunnerOutput, ModelRunnerOutput)
 from vllm.v1.worker.utils import bind_kv_cache
 from vllm_gaudi.extension.bucketing.common import HPUBucketingManager
 from vllm_gaudi.utils import is_fake_hpu
 from vllm_gaudi.v1.worker.host_headroom import host_identity, host_memory_headroom_bytes
+from vllm_gaudi.kimi_k3_gate import is_kimi_k3_vllm_config
+from vllm_gaudi.v1.worker.hpu_affinity import apply_affinity
 from vllm_gaudi.v1.worker.hpu_model_runner import (HPUModelRunner, _GDN_MAMBA_TYPES, _rebind_moe_expert_weights)
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
@@ -45,7 +48,7 @@ logger = init_logger()
 _QUANT_CONFIG_UNCHANGED = object()
 
 if TYPE_CHECKING:
-    from vllm.v1.core.scheduler import GrammarOutput, SchedulerOutput
+    from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
 
 def setup_step_profiler(steps):
@@ -281,6 +284,10 @@ class HPUWorker(WorkerBase):
         self.parallel_config.rank = rank
         self.distributed_init_method = distributed_init_method
         self.is_driver_worker = is_driver_worker
+        # As WorkerBase.__init__: without this, vLLM IR ops (RoPE since vllm-project/vllm#58838) run as opaque
+        # torch custom ops, which the HPU compile backend cannot trace.
+        vllm_config.kernel_config.ir_op_priority.set_default()
+        vllm.ir.set_default_torch_wrap(vllm_config.compilation_config.ir_enable_torch_wrap)
 
         if self.cache_config.cache_dtype == "auto":
             self.cache_dtype = self.model_config.dtype
@@ -378,6 +385,11 @@ class HPUWorker(WorkerBase):
         init_worker_distributed_environment(self.vllm_config, self.rank, self.distributed_init_method, self.local_rank)
         # Set random seed.
         set_random_seed(self.model_config.seed)
+        # The device is open now (the opened /dev/accel node identifies the card); threads created from here on
+        # inherit the mask and the ones that already exist are pinned explicitly.
+        # Kimi-K3 only; other models keep the upstream behaviour (no affinity handling).
+        if is_kimi_k3_vllm_config(self.vllm_config):
+            apply_affinity(self.rank, self.local_rank)
         with set_current_vllm_config(self.vllm_config):
             self.model_runner = HPUModelRunner(vllm_config=self.vllm_config, is_driver_worker=self.is_driver_worker)
         self.init_profiler()
@@ -397,8 +409,8 @@ class HPUWorker(WorkerBase):
         self._loaded_model_ref = None
         _trim_host_python_allocator(release_hpu_device=True)
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        return self.model_runner.get_kv_cache_spec()  # type: ignore[union-attr]
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
+        return self.model_runner.get_kv_cache_layer_configs()  # type: ignore[union-attr]
 
     def reset_encoder_cache(self) -> None:
         self.model_runner.reset_encoder_cache()  # type: ignore[union-attr]
@@ -558,10 +570,13 @@ class HPUWorker(WorkerBase):
         # Execute a forward pass with dummy inputs to profile the memory usage
         # of the model.
         kv_caches: dict[str, torch.Tensor] = {}
-        kv_cache_spec = self.model_runner.get_kv_cache_spec()  # type: ignore[union-attr]
+        kv_cache_spec = {
+            name: layer_config.spec
+            for name, layer_config in self.model_runner.get_kv_cache_layer_configs().items()  # type: ignore[union-attr]
+        }
         single_kv_block_size_bytes = 0
         for layer_name, layer_spec in kv_cache_spec.items():
-            if isinstance(layer_spec, FullAttentionSpec):
+            if isinstance(layer_spec, AttentionSpec):
                 dtype = layer_spec.dtype
                 if dtype == torch.float8_e4m3fn and os.environ.get('QUANT_CONFIG', None) is not None and \
                     os.environ.get('VLLM_DYNAMIC_KV_QUANT', None) is not None and not self.model_config.use_mla:
@@ -637,16 +652,17 @@ class HPUWorker(WorkerBase):
             graph_reserved_mem = 0.0 if self.model_config.enforce_eager else 0.1
             logger.warning("Invalid VLLM_GRAPH_RESERVED_MEM value, using default %s", graph_reserved_mem)
         graph_headroom = 1 - graph_reserved_mem
-        available_hpu_memory = free_hpu_memory * \
-            self.cache_config.gpu_memory_utilization
-        hpu_memory_margin = free_hpu_memory * (1 - self.cache_config.gpu_memory_utilization)
+        # gpu_memory_utilization defaults to None upstream; the resolved value applies the default.
+        gpu_memory_utilization = self.cache_config.resolved_gpu_memory_utilization
+        available_hpu_memory = free_hpu_memory * gpu_memory_utilization
+        hpu_memory_margin = free_hpu_memory * (1 - gpu_memory_utilization)
         self.model_runner.mem_margin = hpu_memory_margin  # type: ignore[union-attr]
         cache_size_bytes = available_hpu_memory * graph_headroom
         graph_headroom_bytes = available_hpu_memory * (1 - graph_headroom)
         dummy_block_headroom = single_kv_block_size_bytes
         msg = (f"Free device memory: {format_bytes(free_hpu_memory)}, "
                f"{format_bytes(available_hpu_memory)} usable "
-               f"(gpu_memory_utilization={self.cache_config.gpu_memory_utilization}),"
+               f"(gpu_memory_utilization={gpu_memory_utilization}),"
                f" {format_bytes(graph_headroom_bytes)} reserved for HPUGraphs "
                f"(VLLM_GRAPH_RESERVED_MEM={graph_reserved_mem}), "
                f"{format_bytes(dummy_block_headroom)} reserved for KV cache dummy "
@@ -670,23 +686,33 @@ class HPUWorker(WorkerBase):
         # (torch.compile can't handle as_strided mixed-dtype views).
         # Reduce reported memory so the scheduler computes fewer
         # num_blocks that fit the HPU separate-allocation model.
-        has_attn = any(isinstance(s, FullAttentionSpec) for s in kv_cache_spec.values())
+        has_attn = any(isinstance(s, AttentionSpec) for s in kv_cache_spec.values())
         has_gdn = any(isinstance(s, MambaSpec) and s.mamba_type in _GDN_MAMBA_TYPES for s in kv_cache_spec.values())
         has_standard_mamba = any(
             isinstance(s, MambaSpec) and s.mamba_type not in _GDN_MAMBA_TYPES for s in kv_cache_spec.values())
+        # HPUModelRunner.__init__ runs before determine_available_memory
+        # in this process and sets VLLM_COMPACT_GDN whenever the model has
+        # GDN layers (auto-enabled, or auto-disabled for PD disaggregated
+        # serving). The "0" fallback is therefore only reached by non-GDN
+        # models, where this flag never applies.
         compact_gdn = os.environ.get("VLLM_COMPACT_GDN", "0").strip().lower() in ("1", "true")
-        if has_attn and has_gdn and not compact_gdn:
-            # When compact GDN is OFF, GDN state scales with num_blocks
-            # just like ATN.  GPU shares one raw buffer via as_strided,
-            # but HPU allocates separate tensors per spec type, so the
-            # total per-block cost is real_attn + real_mamba (not
-            # max(real_attn, real_mamba)).  Reduce reported memory so
-            # the scheduler computes fewer num_blocks that fit.
-            # When compact GDN is ON, GDN state is a small fixed
-            # allocation (max_reqs * num_groups + 2), independent of
-            # num_blocks, so no adjustment is needed.
+        # With prefix caching the compact GDN rows mirror the block table,
+        # so the GDN region scales with num_blocks and the block-scaled
+        # adjustment below applies to it as well.
+        gdn_scales_with_blocks = not compact_gdn or self.cache_config.enable_prefix_caching
+        if has_attn and has_gdn and gdn_scales_with_blocks:
+            # When GDN state scales with num_blocks (non-compact GDN, or
+            # compact GDN with prefix caching) just like ATN: the GPU
+            # shares one raw buffer via as_strided, but HPU allocates
+            # separate tensors per spec type, so the total per-block cost
+            # is real_attn + real_mamba (not max(real_attn, real_mamba)).
+            # Reduce reported memory so the scheduler computes fewer
+            # num_blocks that fit.  With compact GDN off prefix caching
+            # the GDN state is a small fixed allocation
+            # (max_reqs * num_groups + 2), independent of num_blocks, so
+            # no adjustment is needed there.
             padded_page = next(iter(kv_cache_spec.values())).page_size_bytes
-            real_attn = next(s.real_page_size_bytes for s in kv_cache_spec.values() if isinstance(s, FullAttentionSpec))
+            real_attn = next(s.real_page_size_bytes for s in kv_cache_spec.values() if isinstance(s, AttentionSpec))
             real_mamba = next(
                 sum(math.prod(sh) * get_dtype_size(dt) for sh, dt in zip(s.shapes, s.dtypes))
                 for s in kv_cache_spec.values() if isinstance(s, MambaSpec) and s.mamba_type in _GDN_MAMBA_TYPES)
@@ -707,7 +733,7 @@ class HPUWorker(WorkerBase):
             # naive_mamba_cache_sharing path allocates independent
             # tensors per layer type, so the real per-block cost is
             # attn_page + mamba_state (not max(attn, mamba)).
-            attn_page_size = next(s.page_size_bytes for s in kv_cache_spec.values() if isinstance(s, FullAttentionSpec))
+            attn_page_size = next(s.page_size_bytes for s in kv_cache_spec.values() if isinstance(s, AttentionSpec))
             mamba_state_per_block = next(
                 sum(math.prod(sh) * get_dtype_size(dt) for sh, dt in zip(s.shapes, s.dtypes))
                 for s in kv_cache_spec.values() if isinstance(s, MambaSpec) and s.mamba_type not in _GDN_MAMBA_TYPES)
@@ -725,7 +751,7 @@ class HPUWorker(WorkerBase):
         # (bytes). Most models route through get_num_blocks() which casts to
         # int, but gemma4's heterogeneous KV layout (interleaved sliding/full
         # layers with different page_size_bytes) collapses into a single
-        # UniformTypeKVCacheSpecs group whose num_blocks math
+        # heterogeneous KV cache group whose num_blocks math
         # (`available_memory // page_size_bytes`) does NOT cast. A float
         # available_memory then yields a float num_blocks, which the
         # scheduler's BlockPool rejects via `isinstance(num_gpu_blocks, int)`.
@@ -842,6 +868,21 @@ class HPUWorker(WorkerBase):
         if is_fake_hpu():
             return
         torch.hpu.synchronize()
+
+    def probe_forward(self) -> str | None:
+        """Readiness probe of /health_generate (vllm#60505): one dummy step, then wait for the device.
+
+        The same dummy step as execute_dummy_batch: a decode, or a one-token prefill on a KV producer. EngineCore calls
+        it only while idle. Returns the error instead of
+        raising it, as WorkerBase.probe_forward documents, so the executor reads every worker's reply.
+        """
+        try:
+            self.model_runner._dummy_run(1)  # type: ignore[union-attr]
+            self.synchronize_device()
+        except Exception as e:
+            logger.exception("Forward probe failed")
+            return repr(e)
+        return None
 
     def get_kv_connector_handshake_metadata(self) -> dict | None:
         """Get KV connector metadata from this worker if available."""
@@ -981,7 +1022,9 @@ class HPUWorker(WorkerBase):
                 with HabanaMemoryProfiler() as m:
                     self.model_runner.initialize_kv_cache(self.kv_cache_config)
                     self.model_runner.defragmenter = OnlineDefragmenter(self.model_runner.kv_caches,
-                                                                        self.model_runner.block_size)
+                                                                        self.model_runner.block_size,
+                                                                        hybrid=self.model_runner.is_kimi_k3
+                                                                        and self.model_runner.num_mamba_like_layers > 0)
                     gc.collect()
                     torch.hpu.synchronize()
                 msg = f"Waking up KV cache, reinitializing it took {m.get_summary_string()}"

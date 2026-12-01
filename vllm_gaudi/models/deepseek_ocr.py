@@ -1,16 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Mapping
-
 import torch
 import habana_frameworks.torch.core as htcore
 
 from vllm.distributed import get_pp_group
 from vllm.sequence import IntermediateTensors
 from vllm.config import VllmConfig
-from vllm.config.multimodal import BaseDummyOptions
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.models.deepseek_ocr import (
     DeepseekOCRForCausalLM,
     DeepseekOCRMultiModalProcessor,
@@ -19,53 +15,12 @@ from vllm.model_executor.models.deepseek_ocr import (
 )
 
 
-class HpuDeepseekOCRDummyInputsBuilder(DeepseekOCRDummyInputsBuilder):
-
-    def get_dummy_mm_data(
-        self,
-        seq_len: int,
-        mm_counts: Mapping[str, int],
-        mm_options: Mapping[str, BaseDummyOptions] | None = None,
-        mm_processor_kwargs: Mapping[str, object] | None = None,
-    ) -> MultiModalDataDict:
-        num_images = mm_counts.get("image", 0)
-
-        max_image_size = self.info.get_image_size_with_most_features()
-
-        image_overrides = mm_options.get("image") if mm_options else None
-
-        # All possible deepseek ocr input is always
-        #    pixel_values: torch.Size([1, 3, 1024, 1024])
-        #    images_crop: torch.Size([sub_image_num, 3, 640, 640])
-        #    images_spatial_crop: torch.Size([1, 2])
-        # Where sub_image_num is in [0, 2, 3, 4, 5, 6], decided by the
-        # resolution and the aspect ratio.
-        # The follow code can imitate all the possible sub_image_num.
-        if image_overrides is not None and image_overrides.width is not None:
-            if image_overrides.width > 1600:
-                image_overrides.width = 1280
-                image_overrides.height = 120
-            elif image_overrides.width > 1280:
-                image_overrides.width = 1280
-                image_overrides.height = 260
-            else:
-                image_overrides.height = 300
-
-        return {
-            "image":
-            self._get_dummy_images(
-                num_images=num_images,
-                width=max_image_size.width,
-                height=max_image_size.height,
-                overrides=image_overrides,
-            )
-        }
-
-
+# The HPU vision warmup builds raw images at the configured sizes itself, so
+# profiling and the encoder budget use upstream's largest-image dummy.
 @MULTIMODAL_REGISTRY.register_processor(
     DeepseekOCRMultiModalProcessor,
     info=DeepseekOCRProcessingInfo,
-    dummy_inputs=HpuDeepseekOCRDummyInputsBuilder,
+    dummy_inputs=DeepseekOCRDummyInputsBuilder,
 )
 class HpuDeepseekOCRForCausalLM(DeepseekOCRForCausalLM):
 
