@@ -94,6 +94,7 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MambaSpec
 
 import vllm_gaudi.models.qwen3_5  # noqa: F401  (GDN class patch side-effect)
+from vllm_gaudi.extension.runtime import get_config
 from vllm_gaudi.models.qwen3_5 import HPUGatedDeltaNetAttention
 
 logger = init_logger(__name__)
@@ -660,7 +661,10 @@ class HpuQSAIndexer(nn.Module):
         if rows.numel():
             flat = slot[rows] * self.max_rows_per_req + group_row[rows]
             assert flat.max().item() < self.num_slots * self.max_rows_per_req, \
-                f"QSA slot overflow: flat {flat.max().item()} >= {self.num_slots * self.max_rows_per_req} (num_slots={self.num_slots}, max_rows={self.max_rows_per_req}); increase num_slots bound"
+                f"QSA slot overflow: flat {flat.max().item()} >= " \
+                f"{self.num_slots * self.max_rows_per_req} " \
+                f"(num_slots={self.num_slots}, max_rows={self.max_rows_per_req}); " \
+                f"increase num_slots bound"
             self.compressed_cache.view(-1,
                                        self.index_head_dim).index_copy_(0, flat,
                                                                         pooled.reshape(-1, self.index_head_dim)[rows])
@@ -883,8 +887,9 @@ def hpu_qsa_sparse_paged_attention(
             if md.block_list is not None else None
         req_of_token = torch.arange(num_tokens, device=device).clamp(max=md.num_real_reqs - 1)
         page = torch.full_like(token_pos, -1)
-        if os.environ.get("VLLM_CONTIGUOUS_PA", "").lower() in ("1", "true", "yes"):
-            raise RuntimeError("VLLM_CONTIGUOUS_PA=true is not supported for Qwen4Exp (occurrence scan assumes non-contiguous layout)")
+        if get_config().use_contiguous_pa:
+            raise RuntimeError("VLLM_CONTIGUOUS_PA=true is not supported for Qwen4Exp "
+                               "(occurrence scan assumes non-contiguous layout)")
         if groups is not None and blist is not None and groups.numel() and \
                 md.num_real_reqs > 0:
             valid_entry = (groups >= 0) & (blist >= 0)
@@ -1894,21 +1899,22 @@ class HpuQwen4ExpModel(nn.Module):
         self.hc_count = int(config.hc_count)
         self.hidden_size = int(config.hidden_size)
 
-        # Slot budget: GDN compact allocator slot ids are
-        # base_slot * num_gdn_groups + g_offset + 1 with num_gdn_groups == 1
-        # (all 36 GDN layers share one group) and base_slot in [0, max_reqs),
-        # so max id == max_reqs.  Add headroom for profile runs.
+        # Slot budget: the GDN compact allocator indexes the side caches by
+        # base_slot * num_gdn_groups + g_offset + 1 (slot 0 = reserved pad; see
+        # hpu_model_runner.py compact GDN allocation), so the largest id is
+        # max_reqs * num_gdn_groups. num_gdn_groups is the runner's count of
+        # GDN mamba kv-cache groups (the "GDN compact tensor" debug line);
+        # _gdn_groups = 2 below stays >= that count as conservative headroom.
+        # Every forward re-checks the unclamped slot ids against num_slots
+        # (HpuQwen4ExpModel.forward) and raises instead of silently aliasing
+        # side caches if the sizing is ever outrun.
         max_reqs = int(vllm_config.scheduler_config.max_num_seqs)
         profile_bs = max_reqs
         for env_key in ("VLLM_PROFILE_PROMPT", "VLLM_PROFILE_DECODE"):
             env_value = os.environ.get(env_key)
             if env_value:
                 profile_bs = max(profile_bs, int(env_value.split(",")[0]))
-        # Slot ids are base_slot * num_gdn_groups + g + 1; with >=2 GDN groups
-        # the max id is max_reqs * num_gdn_groups. Size against the runner
-        # bound (max_num_seqs * num_gdn_groups + 2) with headroom; see
-        # hpu_model_runner.py compact GDN allocation.
-        _gdn_groups = 2  # conservative; matches runner's _num_gdn_groups when compact
+        _gdn_groups = 2  # >= runner's num_gdn_groups for this checkpoint; headroom, see above
         self.num_slots = profile_bs * _gdn_groups + 8
         # Compressed QSA rows per request: one per completed compress group.
         max_len = int(vllm_config.model_config.max_model_len)
@@ -1970,6 +1976,20 @@ class HpuQwen4ExpModel(nn.Module):
         flat_input_ids = input_ids.reshape(-1)
         num_tokens = int(flat_input_ids.shape[0])
         ple_md = _get_hpu_metadata(num_tokens)
+        if ple_md is not None and ple_md.request_slots.numel():
+            # One loud unclamped slot-bound check per forward (a single
+            # .max().item() host sync): the GDN compact allocator indexes
+            # the side caches by base_slot * num_gdn_groups + g_offset + 1,
+            # so ids >= num_slots mean the runner's group count or request
+            # count outran the slot sizing in HpuQwen4ExpModel.__init__.
+            # Without this, consumers clamp (the QSA indexer) or wrap (the
+            # PLE ring), silently aliasing one request's side caches onto
+            # another's.
+            max_slot = int(ple_md.request_slots.max().item())
+            if max_slot >= self.num_slots:
+                raise RuntimeError(f"Qwen4Exp GDN state-slot id {max_slot} exceeds num_slots={self.num_slots}: "
+                                   "the runner allocated more GDN groups or requests than HpuQwen4ExpModel "
+                                   "sized for; increase the slot budget (see HpuQwen4ExpModel).")
         hidden_states = self.embed_input_ids(flat_input_ids)
         # The runner may deliver input_ids batched ([bs, seq] prefill /
         # [bs, 1] decode); the HC stream expansion below tiles the hidden
