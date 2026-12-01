@@ -899,17 +899,23 @@ class InputBatch:
                 if req_id not in seen_req_ids and req_id in self.logprob_token_ids:
                     logprob_token_ids[i] = self.logprob_token_ids[req_id]
                 seen_req_ids.add(req_id)
+        # Same keying again: each padded duplicate would draw one more sample from the request's stream, so a
+        # seeded request's output would depend on the padded batch size.
+        generators: dict[int, torch.Generator] = {}
+        if self.generators:
+            seen_rows: set[int] = set()
+            for i, req_idx in enumerate(req_indices):
+                generator = self.generators.get(req_idx)
+                if req_idx not in seen_rows and req_idx not in discarded_rows and generator is not None:
+                    generators[i] = generator
+                seen_rows.add(req_idx)
         return SamplingMetadata(
             temperature=self.temperature.index_select(0, idx),
             all_greedy=self.all_greedy,
             all_random=self.all_random,
             top_p=None if self.no_top_p else self.top_p.index_select(0, idx),
             top_k=None if self.no_top_k else self.top_k.index_select(0, idx),
-            generators={
-                i: self.generators[req_idx]
-                for i, req_idx in enumerate(req_indices)
-                if req_idx not in discarded_rows and self.generators.get(req_idx, None) is not None
-            },
+            generators=generators,
             max_num_logprobs=self.max_num_logprobs,
             logprob_token_ids=logprob_token_ids or None,
             prompt_token_ids=prompt_token_ids,

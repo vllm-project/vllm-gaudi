@@ -765,7 +765,8 @@ run_async_penalty_consistency_test() {
     echo "✅ Test async-scheduling penalty consistency passed."
 }
 
-# A seeded request samples the same tokens under async scheduling with a chunked prompt as alone under sync scheduling.
+# A seeded request samples the same tokens under async scheduling with a chunked prompt as under sync scheduling, and
+# in a padded decode batch as in a full one.
 run_seeded_sampling_consistency_test() {
     echo "➡️ Testing seeded sampling consistency..."
     VLLM_ENABLE_V1_MULTIPROCESSING=0 VLLM_SKIP_WARMUP=true \

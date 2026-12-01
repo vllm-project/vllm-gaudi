@@ -574,6 +574,21 @@ def test_selective_sampling_metadata_discarded_row_keeps_its_generator(device: s
     assert torch.equal(torch.rand(8, generator=generators["req_2"], device=device).cpu(), _draws_after(device, 8, 0))
 
 
+@pytest.mark.parametrize("device", SAMPLING_DEVICES)
+def test_selective_sampling_metadata_padded_rows_keep_one_generator(device: str):
+    """A padded sampling call repeats its first request. Only that request's own row may draw from its generator:
+    one sample per step, whatever the bucket size."""
+    input_batch = _seeded_batch(device, {"req_0": 7, "req_1": None})
+    metadata = input_batch.make_selective_sampling_metadata([("req_0", []), ("req_1", []), ("req_0", []),
+                                                             ("req_0", [])],
+                                                            skip_copy=True)
+    assert metadata.generators.keys() == {0}
+
+    random_sample(torch.full((4, VOCAB_SIZE), 1.0 / VOCAB_SIZE, device=device), metadata.generators)
+    generator = input_batch.generators[input_batch.req_id_to_index["req_0"]]
+    assert torch.equal(torch.rand(8, generator=generator, device=device).cpu(), _draws_after(device, 7, 1))
+
+
 @pytest.mark.parametrize("device", CUDA_DEVICES)
 def test_selective_sampling_metadata_after_swap(device: str):
     """
