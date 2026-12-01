@@ -7294,6 +7294,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                       (self.max_num_tokens - len(decode_seq_lengths)) // (decode_num_tokens - 1))
             for k, dsl in enumerate(decode_seq_lengths):
                 num_request_tokens = decode_num_tokens if k < num_with_drafts else 1
+                if num_request_tokens > 1:
+                    # The drafts follow the request's tokens and must stay within max_model_len, as a real request's
+                    # do. _generate_seq_lengths leaves room for them only for EAGLE-style drafters.
+                    dsl = min(dsl, self.max_model_len - num_request_tokens)
                 self._add_dummy_request(requests,
                                         scheduled_tokens,
                                         num_computed_tokens=dsl,
