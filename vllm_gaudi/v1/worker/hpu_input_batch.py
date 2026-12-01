@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Datastructures defining an input batch
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, cast
 
@@ -796,14 +796,18 @@ class InputBatch:
         self._sampling_rows_moved = False
 
     def make_selective_sampling_metadata(
-        self,
-        req_id_output_token_ids: list[tuple[str, list[int]]],
-        skip_copy: bool = False,
-        spec_decode: bool = False,
+            self,
+            req_id_output_token_ids: list[tuple[str, list[int]]],
+            skip_copy: bool = False,
+            spec_decode: bool = False,
+            discarded_rows: Collection[int] = (),
     ) -> SamplingMetadata:
         """Sampling metadata for one sampling call, whose row i is request req_id_output_token_ids[i].
 
         spec_decode: the call is the rejection sampler's, see thinking_budget_for_call.
+        discarded_rows: batch rows whose sample is thrown away (async scheduling's forced row of a prefill chunk
+            that does not finish its prompt). They draw from the shared random stream, not from the request's
+            generator, so a seeded request's stream advances only for the tokens it keeps.
         """
         if self._sampling_rows_moved:
             self._resync_moved_rows()
@@ -903,7 +907,8 @@ class InputBatch:
             top_k=None if self.no_top_k else self.top_k.index_select(0, idx),
             generators={
                 i: self.generators[req_idx]
-                for i, req_idx in enumerate(req_indices) if self.generators.get(req_idx, None) is not None
+                for i, req_idx in enumerate(req_indices)
+                if req_idx not in discarded_rows and self.generators.get(req_idx, None) is not None
             },
             max_num_logprobs=self.max_num_logprobs,
             logprob_token_ids=logprob_token_ids or None,

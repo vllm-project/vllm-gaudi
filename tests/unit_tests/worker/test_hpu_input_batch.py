@@ -18,6 +18,7 @@ from vllm_gaudi.v1._vendored._compat import make_tensor_with_pad
 from vllm.v1.pool.metadata import PoolingMetadata
 from vllm_gaudi.v1._vendored.sample.logits_processor import LogitsProcessors
 from vllm_gaudi.v1._vendored.sample.metadata import SamplingMetadata
+from vllm_gaudi.v1._vendored.sample.ops.topk_topp_sampler import random_sample
 from vllm.v1.utils import CpuGpuBuffer
 from vllm_gaudi.v1._vendored.worker.block_table import BlockTable, MultiGroupBlockTable
 from vllm_gaudi.v1.worker.hpu_input_batch import InputBatch, CachedRequestState
@@ -26,6 +27,8 @@ VOCAB_SIZE = 1024
 NUM_OUTPUT_TOKENS = 20
 MAX_PROMPT_SIZE = 100
 CUDA_DEVICES = ['hpu']
+# The seeded-generator tests also run on CPU: the row keying does not depend on the device.
+SAMPLING_DEVICES = ['cpu', 'hpu']
 MAX_NUM_PROMPT_TOKENS = 64
 THINK_START, THINK_END = 1000, 1001
 
@@ -507,6 +510,68 @@ def test_selective_sampling_metadata_rekeys_bad_words(device: str):
     metadata = input_batch.make_selective_sampling_metadata([("req_2", []), ("req_1", []), ("req_2", []),
                                                              ("req_2", [])])
     assert metadata.bad_words_token_ids == {0: [[8, 9]], 1: [[7]]}
+
+
+def _seeded_batch(device: str, seeds: dict[str, Optional[int]]) -> InputBatch:
+    """A batch of random-sampling requests; the ones with a seed get their own generator, as the runner gives them."""
+    input_batch = InputBatch(
+        max_num_reqs=len(seeds),
+        max_model_len=1024,
+        max_num_batched_tokens=1024,
+        device=torch.device(device),
+        pin_memory=device != "cpu" and is_pin_memory_available(),
+        vocab_size=VOCAB_SIZE,
+        block_sizes=[1],
+        kernel_block_sizes=[1],
+    )
+    for req_id, seed in seeds.items():
+        generator = None
+        if seed is not None:
+            generator = torch.Generator(device=device)
+            generator.manual_seed(seed)
+        input_batch.add_request(
+            CachedRequestState(
+                req_id=req_id,
+                prompt_token_ids=[1, 2, 3],
+                sampling_params=SamplingParams(temperature=1.0, seed=seed),
+                pooling_params=None,
+                mm_features=[],
+                block_ids=([], ),
+                generator=generator,
+                num_computed_tokens=0,
+                output_token_ids=[],
+            ))
+    input_batch.refresh_sampling_metadata()
+    return input_batch
+
+
+def _draws_after(device: str, seed: int, num_draws: int) -> torch.Tensor:
+    """What a generator with this seed draws next after num_draws one-row sampling calls."""
+    generator = torch.Generator(device=device)
+    generator.manual_seed(seed)
+    probs = torch.full((1, VOCAB_SIZE), 1.0 / VOCAB_SIZE, device=device)
+    for _ in range(num_draws):
+        random_sample(probs.clone(), {0: generator})
+    return torch.rand(8, generator=generator, device=device).cpu()
+
+
+@pytest.mark.parametrize("device", SAMPLING_DEVICES)
+def test_selective_sampling_metadata_discarded_row_keeps_its_generator(device: str):
+    """Async scheduling samples a prefill chunk that does not finish its prompt and throws the token away. That row
+    must not draw from the request's generator, or a seeded request's stream depends on how its prompt was
+    chunked."""
+    input_batch = _seeded_batch(device, {"req_0": 7, "req_1": None, "req_2": 8})
+    req_ids = ["req_0", "req_1", "req_2"]
+    # skip_copy: the generators do not depend on it, and it keeps the CPU variant off the host-to-HPU update.
+    metadata = input_batch.make_selective_sampling_metadata([(r, []) for r in req_ids],
+                                                            skip_copy=True,
+                                                            discarded_rows={input_batch.req_id_to_index["req_2"]})
+    assert metadata.generators.keys() == {0}
+
+    random_sample(torch.full((3, VOCAB_SIZE), 1.0 / VOCAB_SIZE, device=device), metadata.generators)
+    generators = {r: input_batch.generators[input_batch.req_id_to_index[r]] for r in ("req_0", "req_2")}
+    assert torch.equal(torch.rand(8, generator=generators["req_0"], device=device).cpu(), _draws_after(device, 7, 1))
+    assert torch.equal(torch.rand(8, generator=generators["req_2"], device=device).cpu(), _draws_after(device, 8, 0))
 
 
 @pytest.mark.parametrize("device", CUDA_DEVICES)

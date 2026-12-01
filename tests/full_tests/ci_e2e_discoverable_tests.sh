@@ -765,6 +765,14 @@ run_async_penalty_consistency_test() {
     echo "✅ Test async-scheduling penalty consistency passed."
 }
 
+# A seeded request samples the same tokens under async scheduling with a chunked prompt as alone under sync scheduling.
+run_seeded_sampling_consistency_test() {
+    echo "➡️ Testing seeded sampling consistency..."
+    VLLM_ENABLE_V1_MULTIPROCESSING=0 VLLM_SKIP_WARMUP=true \
+    pytest -v -s "${VLLM_GAUDI_PREFIX}/tests/full_tests/test_seeded_sampling_consistency.py"
+    echo "✅ Test seeded sampling consistency passed."
+}
+
 # Exact-ID sample logprobs (logprob_token_ids, beam search allowlists) in mixed batches, sync and async scheduling,
 # eager and with the compiled sampler. The speculative decoding refusal runs on its own: it needs a second engine.
 run_logprob_token_ids_test() {
@@ -911,6 +919,7 @@ launch_all_tests() {
     run_cpu_offloading_test
     run_offloading_connector_test
     run_async_penalty_consistency_test
+    run_seeded_sampling_consistency_test
     run_logprob_token_ids_test
     run_thinking_token_budget_test
     run_logits_processor_params_test

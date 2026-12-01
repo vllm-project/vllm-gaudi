@@ -1594,6 +1594,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self._draft_token_req_ids: Optional[list[str]] = None
         # Async scheduling: the drafts the next step's inputs take (see _record_draft_token_ids).
         self._async_spec_draft_token_ids: Optional[torch.Tensor] = None
+        # Async scheduling: this step's batch rows whose sample is discarded (a prefill chunk that does not finish
+        # its prompt), set by _prepare_inputs.
+        self.invalid_req_indices: list[int] = []
         self.input_ids_cpu = torch.zeros(self.max_num_tokens,
                                          dtype=torch.int32,
                                          device="cpu",
@@ -3505,9 +3508,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         req_id_output_token_ids_lst = \
             self._generate_req_id_output_token_ids_lst(request_ids, \
                                                        pad_to, logits_reqs)
-        sampling_metadata = self.input_batch.make_selective_sampling_metadata(req_id_output_token_ids_lst,
-                                                                              skip_copy=not batch_changed,
-                                                                              spec_decode=spec_decode)
+        sampling_metadata = self.input_batch.make_selective_sampling_metadata(
+            req_id_output_token_ids_lst,
+            skip_copy=not batch_changed,
+            spec_decode=spec_decode,
+            discarded_rows=set(self.invalid_req_indices) if self.use_async_scheduling else ())
         return sampling_metadata
 
     def _thinking_budget_args(self) -> dict[str, Any]:
@@ -5715,7 +5720,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         num_prefills = len(pd_info.prompt_req_ids)
         num_reqs = num_decodes + num_prefills
         if self.use_async_scheduling:
-            self.invalid_req_indices: list[int] = []
+            self.invalid_req_indices = []
         with self.profiler.record_event('internal', 'prepare_input_tensors'):
             prefill_input_data, decode_input_data = self._prepare_inputs(scheduler_output, num_prefills, num_decodes,
                                                                          warmup_mode)
