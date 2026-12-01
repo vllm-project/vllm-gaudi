@@ -5,14 +5,17 @@ import copy
 import contextlib
 from copy import deepcopy
 import functools
+import inspect
 from functools import partial, wraps
 import itertools
 import math
 import os
+import threading
 import time
 from contextlib import suppress
 from tqdm import tqdm
 from dataclasses import dataclass, field, fields, replace
+from collections.abc import Iterable
 from typing import (TYPE_CHECKING, Any, Callable, NamedTuple, Optional, TypeAlias, Union, cast)
 if os.getenv("QUANT_CONFIG", None) is not None:
     from neural_compressor.torch.quantization import finalize_calibration
@@ -58,7 +61,7 @@ from vllm.model_executor.layers.fused_moe.layer import MoERunner
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.vocab_parallel_embedding import (VocabParallelEmbedding)
-from vllm.model_executor.model_loader import get_model, get_model_loader
+from vllm.model_executor.model_loader import get_model
 from vllm.platforms import current_platform
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (BatchedTensorInputs, MultiModalKwargsItem)
@@ -73,6 +76,7 @@ from vllm.utils.import_utils import LazyLoader
 from vllm_gaudi.utils import (HPUCompileConfig, is_fake_hpu, async_h2d_copy, getattr_nested, setattr_nested)
 from vllm_gaudi.v1.attention.backends.hpu_attn import HPUAttentionMetadataV1
 from vllm_gaudi.v1.sample import hpu_rejection_sampler
+from vllm_gaudi.v1.sample.hpu_watermark_sampler import HPUWatermarkSampler
 from vllm.v1.attention.backends.utils import create_fast_prefill_custom_backend
 from vllm.v1.core.kv_cache_utils import is_mamba_group
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
@@ -86,6 +90,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 from vllm.v1.worker.gpu.kv_connector import KVConnector, NO_OP_KV_CONNECTOR, get_kv_connector
+from vllm.v1.watermarking import create_watermarker
 from vllm.v1.outputs import (EMPTY_MODEL_RUNNER_OUTPUT, LogprobsLists, LogprobsTensors, DraftTokenIds,
                              ModelRunnerOutput, AsyncModelRunnerOutput, KVConnectorOutput)
 from vllm.v1.pool.metadata import PoolingMetadata
@@ -93,11 +98,13 @@ from vllm_gaudi.v1._vendored.sample.metadata import SamplingMetadata
 from vllm.v1.worker.utils import bind_kv_cache, add_kv_sharing_layers_to_kv_cache_groups
 from vllm.v1.utils import CpuGpuBuffer
 from vllm_gaudi.v1.worker.hpu_input_batch import InputBatch, CachedRequestState, splice_placeholders
-from vllm.distributed.parallel_state import get_pp_group, get_dp_group
+from vllm.distributed.parallel_state import get_pp_group, get_dp_group, get_tp_group
+from vllm.sequence import IntermediateTensors
 from vllm.model_executor.models.interfaces import (supports_eagle3, supports_transcription)
 from vllm.model_executor.models.interfaces_base import (VllmModelForPooling, is_pooling_model, is_text_generation_model)
 from vllm.tasks import GenerationTask, PoolingTask, SupportedTask
-from vllm.v1.worker.utils import (AttentionGroup, prepare_kernel_block_sizes, sanity_check_mm_encoder_outputs)
+from vllm.v1.worker.utils import (AttentionGroup, EncoderTimingStats, prepare_kernel_block_sizes,
+                                  sanity_check_mm_encoder_outputs)
 from vllm_gaudi.v1._vendored.sample.rejection_sampler import PLACEHOLDER_TOKEN_ID, RejectionSampler
 from vllm_gaudi.v1._vendored.spec_decode.eagle import EagleProposer
 from vllm_gaudi.v1._vendored.spec_decode.metadata import SpecDecodeMetadata
@@ -109,7 +116,7 @@ from torch.nn.utils.rnn import pad_sequence
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.sampling_params import SamplingParams
 from vllm.pooling_params import PoolingParams
-from vllm.lora.layers import LoRAMapping
+from vllm.lora.layers import LoRAMapping, LoRAMappingType
 from vllm.lora.request import LoRARequest
 from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
 from vllm.model_executor.models import supports_lora, supports_multimodal
@@ -962,7 +969,7 @@ def maybe_set_mamba_kv_cache_groups_ids(model, kv_cache_config: KVCacheConfig):
 
     mamba_like_arch = [
         "GraniteMoeHybridForCausalLM", "Qwen3_5MoeForConditionalGeneration", "Qwen3_5ForConditionalGeneration",
-        "Qwen3NextForCausalLM", "NemotronHForCausalLM"
+        "Qwen3NextForCausalLM", "NemotronHForCausalLM", "FalconH1ForCausalLM"
     ]
     if not any(arch in getattr(model.config, 'architectures', []) for arch in mamba_like_arch):
         return
@@ -981,6 +988,10 @@ def maybe_set_mamba_kv_cache_groups_ids(model, kv_cache_config: KVCacheConfig):
                 return layers[idx]
         return None
 
+    # Falcon-H1 registers its mixers as "model.<num_hidden_layers + N>.mixer",
+    # so the layer index cannot be parsed from the name; match the prefix.
+    prefix_to_module = {m.prefix: m for _, m in model.named_modules() if isinstance(getattr(m, 'prefix', None), str)}
+
     # Iterate through all KV cache groups
     for group_idx, kv_group in enumerate(kv_cache_config.kv_cache_groups):
         # kv_group.layer_names contains strings like "model.layers.5.mixer"
@@ -996,13 +1007,15 @@ def maybe_set_mamba_kv_cache_groups_ids(model, kv_cache_config: KVCacheConfig):
                 # would also break the int(parts[-2]) index parsing).
                 if not layer_name.endswith('.mixer'):
                     continue
-                layer_idx = int(layer_name.split('.')[-2])  # "...layers.5.mixer" -> 5
-                layer = _get_decoder_layer_by_idx(model, layer_idx)
-                # The Mamba block is exposed as ".mamba" (Granite) or ".mixer"
-                # (Nemotron-H) depending on the model.
-                mamba_mixer = getattr(layer, 'mamba', None)
+                mamba_mixer = prefix_to_module.get(layer_name)
                 if mamba_mixer is None:
-                    mamba_mixer = getattr(layer, 'mixer', None)
+                    layer_idx = int(layer_name.split('.')[-2])  # "...layers.5.mixer" -> 5
+                    layer = _get_decoder_layer_by_idx(model, layer_idx)
+                    # The Mamba block is exposed as ".mamba" (Granite) or ".mixer"
+                    # (Nemotron-H) depending on the model.
+                    mamba_mixer = getattr(layer, 'mamba', None)
+                    if mamba_mixer is None:
+                        mamba_mixer = getattr(layer, 'mixer', None)
                 if mamba_mixer is not None:
                     # A 0-dim tensor, not a Python int, as in the linear_attn
                     # branch below: dynamo specializes on int VALUES, so with N
@@ -1198,6 +1211,9 @@ class HpuModelAdapter(torch.nn.Module, HpuKVConnectorModelRunnerMixin):
         self._rotary_embed_module = self._get_rotary_embedding_module(self.model)
         self._rotary_prepare_cos_sin = self._get_prepare_cos_sin()
         self.flatten_input = get_config().flatten_input
+        from vllm.model_executor.models.transformers.base import Base as TransformersBase
+        self.is_transformers_backend = isinstance(model, TransformersBase)
+        self.flatten_positions = self.is_transformers_backend and not vllm_config.model_config.uses_mrope
         self.is_mm_optimized = is_mm_optimized(self.model)
         self.sliding_window = vllm_config.model_config.get_sliding_window()
         self.interleaved_sliding_window = (is_interleaved(vllm_config.model_config.hf_text_config)
@@ -1223,6 +1239,10 @@ class HpuModelAdapter(torch.nn.Module, HpuKVConnectorModelRunnerMixin):
                         disable_tensor_cache=True)
 
         self.pooling_model = vllm_config.model_config.pooler_config is not None
+        forward_params = inspect.signature(self.model.forward).parameters
+        intermediate_param = forward_params.get('intermediate_tensors')
+        self.requires_intermediate_tensors = (intermediate_param is not None
+                                              and intermediate_param.default is inspect.Parameter.empty)
 
     def _get_rotary_embedding_module(self, model: torch.nn.Module):
         """
@@ -1293,8 +1313,10 @@ class HpuModelAdapter(torch.nn.Module, HpuKVConnectorModelRunnerMixin):
 
         num_real_tokens = input_ids.size(0) if self.pooling_model \
             else input_ids.size(0) * input_ids.size(1)
-        if self.flatten_input:
+        if self.flatten_input or self.is_transformers_backend:
             kwargs['input_ids'] = input_ids.view(-1)
+            if self.flatten_positions:
+                kwargs['positions'] = kwargs['positions'].view(-1)
             # Speculative drafters (e.g. NemotronHMTP) also take the target
             # hidden states, which the proposer passes as [batch, seq, hidden].
             hidden_states = kwargs.get('hidden_states')
@@ -1307,12 +1329,17 @@ class HpuModelAdapter(torch.nn.Module, HpuKVConnectorModelRunnerMixin):
                                  num_tokens=self.dummy_num_input_tokens,
                                  num_tokens_across_dp=self.dummy_num_tokens_across_dp_cpu), set_hpu_dp_metadata(
                                      self.vllm_config, num_real_tokens):
+            if self.requires_intermediate_tensors:
+                kwargs.setdefault('intermediate_tensors', None)
             hidden_states = self.model(*args, **kwargs)
             if self._rotary_prepare_cos_sin is not None:
                 self._reset_rotary_cos_sin()
         return hidden_states
 
     def embed_input_ids(self, input_ids, multimodal_embeddings=None, is_multimodal=False):
+        if multimodal_embeddings is None:
+            # Text-only models do not accept the multimodal kwargs.
+            return self.model.embed_input_ids(input_ids)
         return self.model.embed_input_ids(input_ids=input_ids,
                                           multimodal_embeddings=multimodal_embeddings,
                                           is_multimodal=is_multimodal)
@@ -1322,6 +1349,15 @@ class HpuModelAdapter(torch.nn.Module, HpuKVConnectorModelRunnerMixin):
 
     def compute_logits(self, *args, **kwargs):
         return self.model.compute_logits(*args, **kwargs)
+
+    def make_dummy_intermediate_tensors(self, input_ids):
+        # Same layout the previous PP stage hands over for these input_ids.
+        tensors = self.model.make_empty_intermediate_tensors(batch_size=input_ids.numel(),
+                                                             dtype=self.dtype,
+                                                             device=input_ids.device)
+        if self.flatten_input or self.is_transformers_backend:
+            return tensors
+        return IntermediateTensors({k: v.view(*input_ids.shape, -1) for k, v in tensors.tensors.items()})
 
     # def sample(self, *args, **kwargs):
     #    return self.sampler(*args, **kwargs)
@@ -1500,11 +1536,16 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self.is_kimi_k3 = is_kimi_k3_model_config(self.model_config)
         self.cache_config = vllm_config.cache_config
         self.lora_config = vllm_config.lora_config
+        self.lora_manager: LRUCacheWorkerLoRAManager | None = None
         self.load_config = vllm_config.load_config
         self.parallel_config = vllm_config.parallel_config
         self.scheduler_config = vllm_config.scheduler_config
         self.speculative_config = vllm_config.speculative_config
         self.observability_config = vllm_config.observability_config
+        self.enable_encoder_timing = bool(self.observability_config
+                                          and self.observability_config.enable_mm_processor_stats)
+        self.encoder_timing_registry: dict[str, EncoderTimingStats] = {}
+        self._encoder_timing_lock = threading.Lock()
         self.is_driver_worker = is_driver_worker
         # Replaced by an active connector once the KV caches exist (initialize_kv_cache).
         self.kv_connector: KVConnector = NO_OP_KV_CONNECTOR
@@ -1520,7 +1561,14 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self.use_aux_hidden_state_outputs = False
         self.supports_mm_inputs = False
 
-        self.sampler = Sampler()
+        self.watermark_sampler: Optional[HPUWatermarkSampler] = None
+        if (wm_config := self.vllm_config.watermark_config) is None:
+            self.sampler = Sampler()
+        else:
+            self.sampler = self.watermark_sampler = HPUWatermarkSampler(
+                create_watermarker(wm_config),
+                deduplicate_contexts=wm_config.deduplicate_contexts,
+                deduplicate_contexts_max_history=wm_config.deduplicate_contexts_max_history)
 
         # NOTE(kzawora) update_env is a hack to work around VLLMKVCache in
         # hpu-extension which selects fetch_from_cache implementation based
@@ -1633,7 +1681,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         else:
             self.max_encoder_len = 0
 
-        mamba_like = ["mamba", "gdn_attention", "linear_attention"]
+        # "hybrid" layers (Falcon-H1, Zamba2) hold mamba and attention in one layer.
+        mamba_like = ["mamba", "hybrid", "gdn_attention", "linear_attention"]
 
         self.num_mamba_like_layers = sum(
             self.model_config.get_num_layers_by_block_type(self.parallel_config, block_type)
@@ -1650,7 +1699,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # initialize_kv_cache) and re-triggers "not warmed-up" recompilations /
         # non-deterministic tool-calling output.
         self.num_gdn = 0
-        if (self.num_mamba_like_layers > 0 and self.model_config.hf_config.model_type != "granitemoehybrid"):
+        if (self.num_mamba_like_layers > 0
+                and self.model_config.hf_config.model_type not in ("granitemoehybrid", "jamba")):
             # Auto-enable hybrid cache for GDN/mamba-like models.
             gdn_types = ["gdn_attention", "linear_attention"]
             self.num_gdn = sum(
@@ -2499,6 +2549,26 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             raise RuntimeError("LoRA is not enabled.")
         self.lora_manager.remove_all_adapters()
 
+    def add_lora(self, lora_request: LoRARequest) -> bool:
+        if self.lora_manager is None:
+            raise RuntimeError("LoRA is not enabled.")
+        return self.lora_manager.add_adapter(lora_request)
+
+    def remove_lora(self, lora_id: int) -> bool:
+        if self.lora_manager is None:
+            raise RuntimeError("LoRA is not enabled.")
+        return self.lora_manager.remove_adapter(lora_id)
+
+    def pin_lora(self, lora_id: int) -> bool:
+        if self.lora_manager is None:
+            raise RuntimeError("LoRA is not enabled.")
+        return self.lora_manager.pin_adapter(lora_id)
+
+    def list_loras(self) -> set[int]:
+        if self.lora_manager is None:
+            raise RuntimeError("LoRA is not enabled.")
+        return self.lora_manager.list_adapters()
+
     def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
         """
         Generates the KV cache layer config (allocation manager and cache
@@ -2723,13 +2793,16 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 # Non-empty only for a request resumed after preemption.
                 output_token_ids=list(new_req_data.prefill_token_ids[new_req_data.prompt_len:]),
                 lora_request=new_req_data.lora_request,
+                prompt_embeds=new_req_data.prompt_embeds,
+                prompt_is_token_ids=new_req_data.prompt_is_token_ids,
             )
 
             # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
             if self.uses_mrope:
+                mrope_model = self.model if self.is_pooling_model else self.model.model
                 self.requests[req_id].mrope_positions, \
                     self.requests[req_id].mrope_position_delta = \
-                    self.model.model.get_mrope_input_positions(
+                    mrope_model.get_mrope_input_positions(
                         self.requests[req_id].prompt_token_ids,
                         self.requests[req_id].mm_features
                 )
@@ -2986,12 +3059,113 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         return {}
 
+    @staticmethod
+    def _sync_for_encoder_timing():
+        if htorch.utils.internal.is_lazy():
+            htorch.core.mark_step()
+        torch.hpu.synchronize()
+
+    @contextlib.contextmanager
+    def _timed_encoder_operation(self, request_ids: list[str]):
+        if not (self.enable_encoder_timing and request_ids):
+            yield
+            return
+        self._sync_for_encoder_timing()
+        start_time = time.perf_counter()
+        try:
+            yield
+        finally:
+            self._sync_for_encoder_timing()
+            per_request_time = (time.perf_counter() - start_time) / len(request_ids)
+            with self._encoder_timing_lock:
+                for req_id in request_ids:
+                    stats = self.encoder_timing_registry.setdefault(req_id, EncoderTimingStats())
+                    stats.encoder_forward_secs += per_request_time
+                    stats.num_encoder_calls += 1
+
+    def get_encoder_timing_stats(self) -> dict[str, dict[str, float | int]]:
+        with self._encoder_timing_lock:
+            stats = {req_id: s.to_dict() for req_id, s in self.encoder_timing_registry.items()}
+            self.encoder_timing_registry.clear()
+            return stats
+
+    def _set_mm_encoder_lora_masks(self, tower_mask, connector_mask, zero: bool = False) -> None:
+        adapter_manager = self.lora_manager._adapter_manager
+        mm_mapping = adapter_manager.mm_mapping
+        for prefixes, mask in ((mm_mapping.tower_model, tower_mask), (mm_mapping.connector, connector_mask)):
+            for prefix in prefixes:
+                wrapper = adapter_manager.punica_wrapper_mapping.get(prefix)
+                if wrapper is not None:
+                    wrapper.lora_mask = mask
+                    wrapper.zero_lora_mask = zero
+
+    def _clear_mm_encoder_lora(self) -> None:
+        self._set_mm_encoder_lora_masks(None, None)
+        model = self.get_model()
+        if hasattr(model, "mm_lora_item_hook"):
+            model.mm_lora_item_hook = None
+
+    def _use_mm_lora(self) -> bool:
+        return bool(self.lora_config) and self.lora_manager.supports_tower_connector_lora()
+
+    def _set_mm_encoder_lora(self, items: list[tuple[Optional[LoRARequest], Any]]) -> None:
+        """Activate LoRAs and build per-token masks for one tower/connector batch."""
+        adapter_manager = self.lora_manager._adapter_manager
+        model = self.get_model()
+        lora_ids = [r.lora_int_id if r else 0 for r, _ in items]
+        counts = [
+            model.get_mm_lora_token_counts(modality=f.modality,
+                                           mm_kwargs=f.data,
+                                           num_mm_embeds=f.mm_position.get_num_embeds()) for _, f in items
+        ]
+        tower_counts = [t for t, _ in counts]
+        connector_counts = [c for _, c in counts]
+        has_connector = bool(adapter_manager.mm_mapping.connector) and all(c is not None for _, c in counts)
+        lora_requests = {r for r, _ in items if r}
+
+        def build(ids, row_counts):
+            rank = self.lora_config.max_lora_rank
+            mask = torch.zeros(sum(row_counts), self.lora_config.max_loras * rank, dtype=self.lora_config.lora_dtype)
+            row = 0
+            for lora_id, n in zip(ids, row_counts):
+                if lora_id != 0:
+                    col = adapter_manager.lora_index_to_id.index(lora_id) * rank
+                    mask[row:row + n, col:col + rank] = 1
+                row += n
+            return mask.to(self.device)
+
+        def activate(row_counts, mapping_type):
+            index_mapping = [i for i, n in zip(lora_ids, row_counts) for _ in range(n)]
+            self.lora_manager.set_active_adapters(
+                lora_requests, LoRAMapping(index_mapping, lora_ids, is_prefill=False, type=mapping_type))
+
+        activate(tower_counts, LoRAMappingType.TOWER)
+        if hasattr(model, "mm_lora_item_hook"):
+            # The model pads each item itself, so it requests masks per item at the padded row count.
+            if has_connector:
+                activate(connector_counts, LoRAMappingType.CONNECTOR)
+
+            def item_hook(idx, stage, rows):
+                mask = build([lora_ids[idx]], [rows])
+                self._set_mm_encoder_lora_masks(mask if stage == "tower" else None,
+                                                mask if stage == "connector" else None)
+
+            model.mm_lora_item_hook = item_hook
+            return
+        connector_mask = None
+        if has_connector:
+            activate(connector_counts, LoRAMappingType.CONNECTOR)
+            connector_mask = build(lora_ids, connector_counts)
+        self._set_mm_encoder_lora_masks(build(lora_ids, tower_counts), connector_mask)
+
     # source: vllm/v1/worker/gpu_model_runner.py at vLLM b46907cce0 (file removed upstream)
     def _execute_mm_encoder(self, scheduler_output: "SchedulerOutput", req_ids: list[str]):
         # Batch the multi-modal inputs.
         mm_kwargs = list[tuple[str, MultiModalKwargsItem]]()
         # List of tuple (mm_hash, pos_info)
         mm_hashes_pos = list[tuple[str, PlaceholderRange]]()
+        # (lora_request, feature) per item, aligned with mm_kwargs; used for tower/connector LoRA.
+        mm_lora_items = list[tuple[Optional[LoRARequest], Any]]()
         if self.is_kimi_k3:
             # The scheduler dedups identical mm_hash values within a step, so the payload of an item may be
             # held by another request of the step. Encode only items overlapping the tokens scheduled here.
@@ -3038,6 +3212,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         continue
                     mm_kwargs.append((mm_feature.modality, mm_feature.data))
                     mm_hashes_pos.append((mm_hash, mm_feature.mm_position))
+                    mm_lora_items.append((req_state.lora_request, mm_feature))
 
         if not mm_kwargs:
             return
@@ -3055,27 +3230,37 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # multimodal inputs. The proper solution should be reordering the
         # encoder outputs.
         encoder_outputs = []
-        for _, num_items, mm_kwargs_group in group_and_batch_mm_kwargs(
-                mm_kwargs,
-                device=self.device,
-                pin_memory=self.pin_memory,
-        ):
-            # Run the encoder.
-            # `curr_group_outputs` is either of the following:
-            # 1. A tensor of shape (num_items, feature_size, hidden_size)
-            # in case feature_size is fixed across all multimodal items.
-            # 2. A list or tuple (length: num_items) of tensors, each of shape
-            # (feature_size, hidden_size) in case the feature size is dynamic
-            # depending on the input multimodal items.
-            curr_group_outputs = self.model.embed_multimodal(**mm_kwargs_group)
+        use_mm_lora = self._use_mm_lora() \
+            and len(mm_lora_items) == len(mm_kwargs)
+        item_start = 0
+        encoder_req_ids = [r for r in req_ids if r in scheduler_output.scheduled_encoder_inputs]
+        with self._timed_encoder_operation(encoder_req_ids):
+            for _, num_items, mm_kwargs_group in group_and_batch_mm_kwargs(
+                    mm_kwargs,
+                    device=self.device,
+                    pin_memory=self.pin_memory,
+            ):
+                # Run the encoder.
+                # `curr_group_outputs` is either of the following:
+                # 1. A tensor of shape (num_items, feature_size, hidden_size)
+                # in case feature_size is fixed across all multimodal items.
+                # 2. A list or tuple (length: num_items) of tensors, each of shape
+                # (feature_size, hidden_size) in case the feature size is dynamic
+                # depending on the input multimodal items.
+                if use_mm_lora:
+                    self._set_mm_encoder_lora(mm_lora_items[item_start:item_start + num_items])
+                    item_start += num_items
+                curr_group_outputs = self.model.embed_multimodal(**mm_kwargs_group)
+                if use_mm_lora:
+                    self._clear_mm_encoder_lora()
 
-            sanity_check_mm_encoder_outputs(
-                curr_group_outputs,
-                expected_num_items=num_items,
-            )
+                sanity_check_mm_encoder_outputs(
+                    curr_group_outputs,
+                    expected_num_items=num_items,
+                )
 
-            for output in curr_group_outputs:
-                encoder_outputs.append(output)
+                for output in curr_group_outputs:
+                    encoder_outputs.append(output)
 
         # NOTE: Encoder outputs are cached by mm_hash and fetched in
         # _gather_mm_embeddings, so reordering is not necessary.
@@ -3287,11 +3472,74 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         return inputs_embeds, model_mm_kwargs
 
+    def _apply_prompt_embeds(
+        self,
+        token_ids: torch.Tensor,
+        inputs_embeds: torch.Tensor | None,
+        scheduler_output: "SchedulerOutput",
+        req_ids: list[str],
+    ) -> torch.Tensor | None:
+        """Overlay the scheduled prompt-embedding rows onto the prefill batch's input embeddings."""
+        if not self.input_batch.req_prompt_embeds:
+            return inputs_embeds
+        batch_rows = token_ids.shape[0] if token_ids.ndim == 2 else 1
+        seq_len = token_ids.shape[-1]
+        placements = []
+        offset = 0
+        for i, req_id in enumerate(req_ids):
+            req_idx = self.input_batch.req_id_to_index[req_id]
+            num_scheduled = scheduler_output.num_scheduled_tokens[req_id]
+            entry = self.input_batch.req_prompt_embeds.get(req_idx)
+            if entry is not None:
+                embeds, is_token_ids = entry
+                start = int(self.input_batch.num_computed_tokens_cpu[req_idx])
+                end = min(start + num_scheduled, embeds.shape[0])
+                if end > start:
+                    placements.append((0 if self.use_merged_prefill else i, offset, embeds[start:end],
+                                       None if is_token_ids is None else is_token_ids[start:end]))
+            if self.use_merged_prefill:
+                offset += num_scheduled
+        if not placements:
+            return inputs_embeds
+        if inputs_embeds is None:
+            inputs_embeds = self.model.embed_input_ids(token_ids.clamp(min=0))
+        hidden_size = inputs_embeds.shape[-1]
+        src = torch.zeros((batch_rows, seq_len, hidden_size), dtype=inputs_embeds.dtype)
+        use_embeds = torch.zeros((batch_rows, seq_len), dtype=torch.bool)
+        for row, col, embeds, is_token_ids in placements:
+            n = embeds.shape[0]
+            src[row, col:col + n] = embeds.to(dtype=src.dtype, device='cpu')
+            use_embeds[row, col:col + n] = True if is_token_ids is None else torch.from_numpy(~is_token_ids)
+        src = src.to(self.device, non_blocking=True)
+        use_embeds = use_embeds.to(self.device, non_blocking=True)
+        merged = torch.where(use_embeds.unsqueeze(-1), src, inputs_embeds.reshape(batch_rows, seq_len, hidden_size))
+        return merged.reshape(-1, hidden_size) if get_config().flatten_input else merged
+
     def get_model(self) -> torch.nn.Module:
         if isinstance(self.model, HpuModelAdapter):
             return self.model.model
         assert self.model is not None
         return self.model
+
+    @contextlib.contextmanager
+    def uncompiled_model(self):
+        """Yield the model without torch.compile wrappers: compiled regions
+        are swapped back to their _orig_mod for the duration (restored on
+        exit) so a saved state_dict matches the raw model's keys."""
+        model = self.model
+        while isinstance(model, (torch._dynamo.eval_frame.OptimizedModule, HpuModelAdapter)):
+            model = model._orig_mod if isinstance(model, torch._dynamo.eval_frame.OptimizedModule) else model.model
+        assert model is not None
+        compiled = [(name, module) for name, module in model.named_modules()
+                    if name and isinstance(module, torch._dynamo.eval_frame.OptimizedModule)]
+
+        for name, module in compiled:
+            setattr_nested(model, name, module._orig_mod)
+        try:
+            yield model
+        finally:
+            for name, module in compiled:
+                setattr_nested(model, name, module)
 
     def is_decoder_only(self, req_id) -> bool:
         return bool(req_id in self.input_batch.req_type and \
@@ -3476,6 +3724,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                                        pad_to, logits_reqs)
         sampling_metadata = self.input_batch.make_selective_sampling_metadata(req_id_output_token_ids_lst,
                                                                               skip_copy=not batch_changed)
+        if self.watermark_sampler is not None and self.input_batch.watermarking_reqs:
+            sampling_metadata.watermark = self.watermark_sampler.make_inputs(
+                [self.requests[req_id] for req_id, _ in req_id_output_token_ids_lst], self.device)
         return sampling_metadata
 
     def get_habana_paged_attn_buffers(self,
@@ -4901,6 +5152,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             use_graphs = False
         if self.model_has_chunked_attention:
             additional_kwargs.update({"model_has_chunked_attention": True})
+        pp_group = get_pp_group()
+        if not pp_group.is_first_rank:
+            # Warmup ranks run independently, so they use dummy inputs instead of recv.
+            additional_kwargs['intermediate_tensors'] = (
+                self.model.make_dummy_intermediate_tensors(token_ids) if warmup_mode else IntermediateTensors(
+                    pp_group.recv_tensor_dict(all_gather_group=get_tp_group())))
         trimmed_attn_metadata = trim_attn_metadata(attn_metadata)
         if self.is_driver_worker:
             model_event_name = ("model_forward_"
@@ -4919,6 +5176,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                                model_mm_kwargs=model_mm_kwargs,
                                                lora_mask=lora_mask,
                                                **additional_kwargs)
+        if isinstance(hidden_states, IntermediateTensors):
+            # Non-last PP stage: hand over to the next stage, no logits here.
+            if not warmup_mode:
+                htorch.core.mark_step()
+                pp_group.send_tensor_dict(hidden_states.tensors, all_gather_group=get_tp_group())
+            return None, None, None, None
         # NOTE(kzawora): returning hidden_states is required in prompt logprobs
         # scenarios, as they will do logit processing on their own
         if self.use_aux_hidden_state_outputs:
@@ -4966,6 +5229,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         # Since prompt logprobs are a rare feature, prioritize simple,
         # maintainable loop over optimal performance.
+        lora_mask_backup = LoraMask.getLoraMask()
         completed_prefill_reqs = []
         for req_id, num_prompt_logprobs in num_prompt_logprobs_dict.items():
             if req_id not in prefill_hidden_states:
@@ -5019,6 +5283,19 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             if hs.dim() == 3:
                 hs = hs.squeeze(0)  # [seq_len, hidden_dim]
             prompt_hidden_states = hs[:num_logits]
+            if self.lora_config:
+                # Rows belong to this request only, so the active mask must
+                # carry exactly their LoRA one-hot (the sampling mask is
+                # per-request, not per-row).
+                lora_mask = torch.zeros(num_logits,
+                                        self.lora_config.max_loras * self.lora_config.max_lora_rank,
+                                        dtype=self.lora_config.lora_dtype)
+                if request.lora_request is not None:
+                    lora_index = self.lora_manager._adapter_manager.lora_index_to_id.\
+                        index(request.lora_request.lora_int_id)
+                    start_col = lora_index * self.lora_config.max_lora_rank
+                    lora_mask[:, start_col:start_col + self.lora_config.max_lora_rank] = 1
+                LoraMask.setLoraMask(lora_mask.to(self.device))
             logits = self.model.compute_logits(prompt_hidden_states)
 
             # Get the "target" tokens for each index. For prompt at index i,
@@ -5035,6 +5312,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             logprobs_tensors.logprob_token_ids[chunk_slice].copy_(gathered.logprob_token_ids, non_blocking=True)
             logprobs_tensors.logprobs[chunk_slice].copy_(gathered.logprobs, non_blocking=True)
             logprobs_tensors.selected_token_ranks[chunk_slice].copy_(gathered.selected_token_ranks, non_blocking=True)
+
+        LoraMask.setLoraMask(lora_mask_backup)
 
         # Remove requests that have completed prefill from the batch
         # num_prompt_logprobs_dict.
@@ -5409,6 +5688,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             pooler_output_list = []
             pooling_params = self.input_batch.pooling_params
             pooling_states = self.input_batch.pooling_states
+            pp_group = get_pp_group()
             htorch.core.mark_step()
             for i, prefillInputData in enumerate(prefillInputData_list):
                 (req_id, input_ids, position_ids, num_scheduled_tokens, attn_metadata,
@@ -5416,6 +5696,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 model_kwargs = {}
                 if token_type_ids is not None and len(token_type_ids) > 0:
                     model_kwargs["token_type_ids"] = token_type_ids
+                if not pp_group.is_first_rank:
+                    model_kwargs["intermediate_tensors"] = IntermediateTensors(
+                        pp_group.recv_tensor_dict(all_gather_group=get_tp_group()))
+
+                lora_mask, lora_logits_mask = self._configure_lora(input_ids.view(1, -1), self.requests, [req_id], True)
+                if lora_mask is not None:
+                    LoraMask.setLoraMask(lora_mask)
 
                 htorch.core.mark_step()
                 with set_forward_context(attn_metadata, self.vllm_config):
@@ -5425,7 +5712,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         **model_kwargs,
                     )
                 htorch.core.mark_step()
-                flattened = hidden_states.view(-1, hidden_states.shape[-1])
+                if isinstance(hidden_states, IntermediateTensors):
+                    pp_group.send_tensor_dict(hidden_states.tensors, all_gather_group=get_tp_group())
+                    continue
+                # Input was padded to a prompt bucket; pool only the tokens of
+                # this request so lengths match the pooling metadata.
+                flattened = hidden_states.view(-1, hidden_states.shape[-1])[:num_scheduled_tokens]
 
                 pooling_metadata = PoolingMetadata(prompt_lens=torch.tensor([num_scheduled_tokens]),
                                                    prompt_token_ids=input_ids,
@@ -5437,10 +5729,14 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 pooling_metadata.build_pooling_cursor(num_scheduled_tokens_np=num_scheduled_tokens_np,
                                                       seq_lens_cpu=seq_lens_cpu,
                                                       device=hidden_states.device)
+                if lora_logits_mask is not None:
+                    LoraMask.setLoraMask(lora_logits_mask)
                 pooled_output = self.model.pooler(hidden_states=flattened, pooling_metadata=pooling_metadata)
                 req_ids_list.append(req_id)
                 pooler_output_list.append(pooled_output[0])
             htorch.core.mark_step()
+            if not pp_group.is_last_rank:
+                return EMPTY_MODEL_RUNNER_OUTPUT
             pooler_output_list_cpu = [tensor.cpu() for tensor in pooler_output_list]
             assert_output_rows(req_ids_list, len(pooler_output_list_cpu))
             pooled_output = ModelRunnerOutput(
@@ -5688,21 +5984,30 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             structured_decode_req_ids: list[str] = []
             self.use_structured_output = True
 
+        pp_group = get_pp_group()
+        is_first_pp_rank = pp_group.is_first_rank
+        is_last_pp_rank = pp_group.is_last_rank
         ######################### PREFILLS #########################
         if num_prefills > 0:
             htorch.core.mark_step()
             for idx, (req_id, prompt_len, token_ids, position_ids, attn_metadata, logits_indices,
                       logits_requests) in enumerate(zip(*shallow_tuple(prefill_data))):
 
-                # Prepare multimodal inputs if any
-                inputs_embeds, model_mm_kwargs = self._get_model_mm_inputs(
-                    token_ids,
-                    token_ids.shape[-1],
-                    scheduler_output,
-                    req_id,
-                )
-
                 lora_mask, lora_logits_mask = self._configure_lora(token_ids, self.requests, req_id, True)
+                if lora_mask is not None:
+                    # embed_input_ids below runs outside the model adapter.
+                    LoraMask.setLoraMask(lora_mask)
+
+                # Prepare multimodal inputs if any; only the first PP rank has embeddings.
+                inputs_embeds, model_mm_kwargs = None, None
+                if is_first_pp_rank:
+                    inputs_embeds, model_mm_kwargs = self._get_model_mm_inputs(
+                        token_ids,
+                        token_ids.shape[-1],
+                        scheduler_output,
+                        req_id,
+                    )
+                    inputs_embeds = self._apply_prompt_embeds(token_ids, inputs_embeds, scheduler_output, req_id)
 
                 self.event_start = self.profiler.get_timestamp_us()
                 self.profiler.start("internal", "prefill")
@@ -5719,6 +6024,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         model_mm_kwargs=model_mm_kwargs,
                         warmup_mode=warmup_mode)
                 htorch.core.mark_step()
+                if not is_last_pp_rank:
+                    continue
                 non_flattened_hidden_states_prefills.append(non_flattened_hidden_states)
                 # Collect prefill hidden states for prompt logprobs.
                 # req_id is a list of request IDs in this prefill batch.
@@ -5819,7 +6126,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 warmup_mode=warmup_mode)
             htorch.core.mark_step()
 
-            if self.use_structured_output and decode_data.spec_decode_metadata is None:
+            if not is_last_pp_rank:
+                pass
+            elif self.use_structured_output and decode_data.spec_decode_metadata is None:
                 logits_decode.append(logits_device[:num_decodes])
                 decode_sampled_requests.extend(self.input_batch.req_ids[:num_decodes])
                 structured_decode_req_ids = list(self.input_batch.req_ids[:num_decodes])
@@ -5916,6 +6225,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                                                        None,
                                                                        warmup_mode=warmup_mode)
             htorch.core.mark_step()
+
+        if not is_last_pp_rank:
+            return None  # type: ignore[return-value]
 
         if self.use_structured_output and (logits_decode or logits_prompt):
             # Scheduler places cached before prompt: the decode rows (without
@@ -7498,6 +7810,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         vision_bucket_manager = self.get_model().vision_bucket_manager
         is_batch_based = vision_bucket_manager.is_batch_based
         mm_config = self.model_config.get_multimodal_config()
+        use_mm_lora = self._use_mm_lora()
 
         is_image_warmup = (mm_config is not None and mm_config.limit_per_prompt.get("image") is not None
                            and "image" in self.mm_budget.mm_limits and self.mm_budget.mm_limits['image'] != 0)
@@ -7619,9 +7932,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                                                        width=width,
                                                                        height=height,
                                                                        count_override=count)
+                    if use_mm_lora:
+                        self._set_mm_encoder_lora_masks(None, None, zero=True)
                     dummy_encoder_outputs = \
                         self.model.embed_multimodal(
                         **batched_dummy_mm_inputs)
+                    if use_mm_lora:
+                        self._clear_mm_encoder_lora()
                     if is_batch_based:
                         sanity_check_mm_encoder_outputs(
                             dummy_encoder_outputs,
@@ -7823,7 +8140,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         ("HabanaWorker.determine_num_available_blocks needs "
                          "to be called before warming up the model.")
 
-                    self.warmup_sampler()
+                    if get_pp_group().is_last_rank:
+                        self.warmup_sampler()
                     self.defragmenter.warmup()
                     prompt_buckets = self.bucketing_manager.prompt_buckets
 
@@ -8652,13 +8970,21 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             new_config = update_config(config, config_overrides)
             setattr(self, config_name, new_config)
 
-    def reload_weights(self) -> None:
-        assert getattr(self, "model", None) is not None, \
-            "Cannot reload weights before model is loaded."
-        model_loader = get_model_loader(self.load_config)
-        logger.info("Reloading weights inplace...")
-        model_loader.load_weights(self.model, model_config=self.model_config)
+    def reload_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
+        assert getattr(self, "model", None) is not None, "Cannot reload weights before model is loaded."
+        from vllm.model_executor.model_loader.reload.inplace import reload_weights
+        with self.uncompiled_model() as model:
+            reload_weights(self.vllm_config, model, weights_iterator, weights_path, is_checkpoint_format)
+            # Reload copies processed weights back into the original Parameters, but
+            # process_weights_after_loading rebuilt moe_op with views of temporaries.
+            _rebind_moe_expert_weights(model)
         torch.hpu.synchronize()
+        self.reset_encoder_cache()
 
     def _record_draft_token_ids(self, draft_token_ids: Optional[Union[list[list[int]], torch.Tensor]]) -> None:
         """Keep a step's drafts for take_draft_token_ids and, with async scheduling, for the next step's inputs.

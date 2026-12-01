@@ -12,9 +12,8 @@ class HPUConv2dLayer(Conv2dLayer):
         K1, K2 = self.kernel_size
         H, W = H // K1, W // K2
 
-        # TODO: HPU doesn't support unfold, implement with view,reshape.
-        #x = x.unfold(2, K1, K1).unfold(3, K2, K2)
-        #x = x.permute(0, 2, 3, 1, 4, 5).reshape(-1, self.input_size)
+        # HPU lacks unfold; narrow so the view matches a valid stride==kernel conv.
+        x = x.narrow(2, 0, H * K1).narrow(3, 0, W * K2).contiguous()
         x = x.view(B, C, H, K1, W, K2)
         x = x.permute(0, 2, 4, 1, 3, 5).reshape(-1, self.input_size)  # [B*H*W, C*K1*K2]
 
@@ -46,6 +45,8 @@ class HPUConv3dLayer(Conv3dLayer):
         B, C, T, H, W = x.shape
         K1, K2, K3 = self.kernel_size
         T, H, W = T // K1, H // K2, W // K3
+        # Same narrow as the 2D case so non-divisible sizes match the reference.
+        x = x.narrow(2, 0, T * K1).narrow(3, 0, H * K2).narrow(4, 0, W * K3).contiguous()
         x = x.view(B, C, T, K1, H, K2, W, K3)
         x = x.permute(0, 2, 4, 6, 1, 3, 5, 7).reshape(-1, self.input_size)
         x = F.linear(

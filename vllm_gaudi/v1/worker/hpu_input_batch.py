@@ -14,6 +14,7 @@ from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams, SamplingType
 from vllm_gaudi.v1._vendored._compat import swap_dict_values
+from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vllm.utils.math_utils import cdiv
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
@@ -109,7 +110,7 @@ class HPUMultiGroupBlockTable(MultiGroupBlockTable):
 class CachedRequestState:
 
     req_id: str
-    prompt_token_ids: list[int]
+    prompt_token_ids: Optional[list[int]]
     mm_features: list[MultiModalFeatureSpec]
     sampling_params: Optional[SamplingParams]
     generator: Optional[torch.Generator]
@@ -123,12 +124,16 @@ class CachedRequestState:
 
     lora_request: Optional[LoRARequest] = None
 
+    prompt_embeds: Optional[torch.Tensor] = None
+    # Per-position mask for mixed token/embedding prompts; None unless both are set.
+    prompt_is_token_ids: Optional[list[bool]] = None
+
     # for pooling models
     pooling_params: PoolingParams | None = None
     pooling_states: PoolingStates | None = None
 
     def __post_init__(self):
-        self.num_prompt_tokens = len(self.prompt_token_ids)
+        self.num_prompt_tokens = length_from_prompt_token_ids_or_embeds(self.prompt_token_ids, self.prompt_embeds)
         if self.pooling_params is not None:
             self.pooling_states = PoolingStates()
 
@@ -138,6 +143,9 @@ class CachedRequestState:
 
     def get_token_id(self, idx: int) -> int:
         if idx < self.num_prompt_tokens:
+            if self.prompt_token_ids is None:
+                raise ValueError(f"Tried to access token index {idx}, but that token was "
+                                 "provided via prompt_embeds, and its ID is unknown.")
             return self.prompt_token_ids[idx]
         else:
             return self.output_token_ids[idx - self.num_prompt_tokens]
@@ -183,6 +191,9 @@ class InputBatch:
             pin_memory=False,
         )
         self.token_ids_cpu = self.token_ids_cpu_tensor.numpy()
+        # req_index -> (prompt embeds [num_prompt_tokens, hidden], is_token_ids mask or None).
+        # Held per request to avoid a max_model_len x hidden_size buffer.
+        self.req_prompt_embeds: dict[int, tuple[torch.Tensor, Optional[np.ndarray]]] = {}
         self.num_tokens = np.zeros(max_num_reqs, dtype=np.int32)
         self.num_tokens_no_spec = np.zeros(max_num_reqs, dtype=np.int32)
         self.num_prompt_tokens = np.zeros(max_num_reqs, dtype=np.int32)
@@ -226,6 +237,7 @@ class InputBatch:
         self.temperature_cpu = self.temperature_cpu_tensor.numpy()
         self.greedy_reqs: set[str] = set()
         self.random_reqs: set[str] = set()
+        self.watermarking_reqs: set[str] = set()
 
         self.top_p = torch.empty((max_num_reqs, ), dtype=torch.float32, device=device)
         self.top_p_cpu_tensor = torch.empty((max_num_reqs, ), dtype=torch.float32, device="cpu", pin_memory=pin_memory)
@@ -353,9 +365,20 @@ class InputBatch:
         self._register_add_request(request, req_index)
 
         # Copy the prompt token ids and output token ids.
-        num_prompt_tokens = len(request.prompt_token_ids)
+        num_prompt_tokens = length_from_prompt_token_ids_or_embeds(request.prompt_token_ids, request.prompt_embeds)
         self.num_prompt_tokens[req_index] = num_prompt_tokens
-        self.token_ids_cpu[req_index, :num_prompt_tokens] = request.prompt_token_ids
+        if request.prompt_token_ids is None:
+            self.token_ids_cpu[req_index, :num_prompt_tokens] = 0
+        else:
+            self.token_ids_cpu[req_index, :num_prompt_tokens] = request.prompt_token_ids
+        if request.prompt_embeds is not None:
+            is_token_ids = None
+            if request.prompt_is_token_ids is not None:
+                is_token_ids = np.asarray(request.prompt_is_token_ids, dtype=bool)
+                self.token_ids_cpu[req_index, :num_prompt_tokens][~is_token_ids] = 0
+            self.req_prompt_embeds[req_index] = (request.prompt_embeds, is_token_ids)
+        else:
+            self.req_prompt_embeds.pop(req_index, None)
         start_idx = num_prompt_tokens
         end_idx = start_idx + len(request.output_token_ids)
         self.token_ids_cpu[req_index, start_idx:end_idx] = request.output_token_ids
@@ -386,6 +409,8 @@ class InputBatch:
             else:
                 self.temperature_cpu[req_index] = sampling_params.temperature
                 self.random_reqs.add(req_id)
+                if sampling_params.watermarking:
+                    self.watermarking_reqs.add(req_id)
 
             self.top_p_cpu[req_index] = sampling_params.top_p
             if sampling_params.top_p < 1:
@@ -486,9 +511,11 @@ class InputBatch:
         self.batch_update_builder.removed_append(req_index)
         self._req_ids[req_index] = None
         self.req_output_token_ids[req_index] = None
+        self.req_prompt_embeds.pop(req_index, None)
 
         self.greedy_reqs.discard(req_id)
         self.random_reqs.discard(req_id)
+        self.watermarking_reqs.discard(req_id)
         self.top_p_reqs.discard(req_id)
         self.top_k_reqs.discard(req_id)
         self.frequency_penalties_reqs.discard(req_id)
@@ -539,6 +566,12 @@ class InputBatch:
             self.num_tokens_no_spec[i2], self.num_tokens_no_spec[i1]
         self.num_prompt_tokens[i1], self.num_prompt_tokens[i2] =\
             self.num_prompt_tokens[i2], self.num_prompt_tokens[i1]
+        embeds_i1 = self.req_prompt_embeds.pop(i1, None)
+        embeds_i2 = self.req_prompt_embeds.pop(i2, None)
+        if embeds_i1 is not None:
+            self.req_prompt_embeds[i2] = embeds_i1
+        if embeds_i2 is not None:
+            self.req_prompt_embeds[i1] = embeds_i2
         self.num_computed_tokens_cpu[i1], self.num_computed_tokens_cpu[i2] =\
             self.num_computed_tokens_cpu[i2], self.num_computed_tokens_cpu[i1]
         self.temperature_cpu[i1], self.temperature_cpu[i2] =\
@@ -619,6 +652,8 @@ class InputBatch:
             self.num_tokens[empty_index] = num_tokens
             self.num_tokens_no_spec[empty_index] = self.num_tokens_no_spec[last_req_index]
             self.num_prompt_tokens[empty_index] = self.num_prompt_tokens[last_req_index]
+            if last_req_index in self.req_prompt_embeds:
+                self.req_prompt_embeds[empty_index] = self.req_prompt_embeds.pop(last_req_index)
             self.num_computed_tokens_cpu[empty_index] = self.num_computed_tokens_cpu[last_req_index]
             self.block_table.move_row(last_req_index, empty_index)
             self.temperature_cpu[empty_index] = self.temperature_cpu[last_req_index]
@@ -1034,16 +1069,8 @@ class InputBatch:
 
     @property
     def needs_output_token_ids(self) -> bool:
-        """Whether any sampler consumer reads output_token_ids this batch.
-
-        Both penalties and bad_words read it, so the -1 placeholders must be
-        repaired before sampling if either is active for any request.
-
-        Upstream also ORs in a custom-logitsprocs flag. HPU refuses custom
-        logits processors, and of the builtin ones only min_tokens reads the
-        outputs, for their count, which the placeholders keep right.
-        """
-        return not self.no_penalties or bool(self.bad_words_token_ids)
+        """Whether any sampler consumer (penalties, bad words, watermarking) reads output_token_ids."""
+        return not self.no_penalties or bool(self.bad_words_token_ids) or bool(self.watermarking_reqs)
 
     @property
     def max_num_logprobs(self) -> Optional[int]:

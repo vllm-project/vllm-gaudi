@@ -17,6 +17,13 @@ class PunicaWrapperHPU(PunicaWrapperBase):
         # tensor size due to padding.
         # TODO: Need to check if this override is still required
         PunicaWrapperBase.__init__(self, 3 * max_num_batched_tokens, max_batches, device)
+        # Mask for multimodal tower/connector wrappers; None uses the global text mask.
+        self.lora_mask: Optional[torch.Tensor] = None
+        # Run with no adapter active, masking whatever rows the layer sees.
+        self.zero_lora_mask = False
+
+    def _get_mask(self) -> torch.Tensor:
+        return LoraMask.getLoraMask() if self.lora_mask is None else self.lora_mask
 
     def add_lora_embedding(self,
                            y: torch.Tensor,
@@ -42,6 +49,10 @@ class PunicaWrapperHPU(PunicaWrapperBase):
         offset_left = 0
 
         for slice_idx in range(len(output_slices)):
+            mask = self.lora_mask
+            if self.zero_lora_mask:
+                a = lora_a_stacked[slice_idx]
+                mask = x.new_zeros(x.shape[0], a.shape[0] * a.shape[2])
             dispatch_bgmv_linear(
                 y[:, offset_left:offset_left + output_slices[slice_idx]],
                 x,
@@ -49,6 +60,7 @@ class PunicaWrapperHPU(PunicaWrapperBase):
                 lora_b_stacked[slice_idx],
                 0,
                 scale,
+                mask,
             )
             offset_left += output_slices[slice_idx]
 
@@ -108,7 +120,7 @@ class PunicaWrapperHPU(PunicaWrapperBase):
         **kwargs,
     ) -> None:
         x = x.view(-1, x.shape[-1])
-        mask = LoraMask.getLoraMask()
+        mask = self._get_mask()
         for slice_idx in range(len(lora_a_stacked)):
             wa = lora_a_stacked[slice_idx][:, 0, :, :]
             num_loras = wa.shape[0]
@@ -131,7 +143,7 @@ class PunicaWrapperHPU(PunicaWrapperBase):
         **kwargs,
     ) -> None:
         y = y.view(-1, y.shape[-1])
-        mask = LoraMask.getLoraMask()
+        mask = self._get_mask()
         offset_left = offset_start
         for slice_idx in range(len(lora_b_stacked)):
             wb = lora_b_stacked[slice_idx][:, 0, :, :]
