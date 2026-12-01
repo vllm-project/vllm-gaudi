@@ -2829,17 +2829,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 self.input_batch.num_tokens_no_spec[req_index] = end_token_index
                 # NOTE(woosuk): `num_tokens` here may include spec decode tokens
                 self.input_batch.num_tokens[req_index] = end_token_index
-            # Add spec_token_ids to token_ids_cpu.
-            spec_token_ids = \
-                scheduler_output.scheduled_spec_decode_tokens.get(
-                    req_id, ())
-            if spec_token_ids:
-                num_spec_tokens = len(spec_token_ids)
-                start_index = self.input_batch.num_tokens_no_spec[req_index]
-                end_token_index = start_index + num_spec_tokens
-                self.input_batch.token_ids_cpu[req_index, start_index:end_token_index] = spec_token_ids
-                # NOTE(woosuk): `num_tokens` here may include spec tokens.
-                self.input_batch.num_tokens[req_index] += num_spec_tokens
+            self._write_scheduled_spec_tokens(req_id, req_index, scheduler_output)
 
         # Check if the batch has changed. If not, we can skip copying the
         # sampling metadata from CPU to GPU.
@@ -2851,7 +2841,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         for req_id in req_ids_to_add:
             req_state = self.requests[req_id]
             req_index = removed_req_indices.pop() if removed_req_indices else None
-            self.input_batch.add_request(req_state, req_index)
+            req_index = self.input_batch.add_request(req_state, req_index)
+            # A request re-added after a skipped step can have drafts; a new one has none.
+            self._write_scheduled_spec_tokens(req_id, req_index, scheduler_output)
 
         # Allocate GDN compact base-slots for newly added requests.
         # Non-prefix-caching mode only: with prefix caching the state rows
@@ -2871,6 +2863,26 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if batch_changed:
             self.input_batch.refresh_sampling_metadata()
         return batch_changed
+
+    def _write_scheduled_spec_tokens(self, req_id: str, req_index: int, scheduler_output: "SchedulerOutput") -> None:
+        """Write the drafts scheduled for verification after the request's last real token.
+
+        The model reads its input ids from this row, and the rejection sampler
+        takes the drafts from them. Under async speculative decoding the ids
+        are the scheduler's -1 placeholders; _scatter_async_spec_input_ids
+        replaces them for requests that ran in the previous step, and a -1 left
+        in place is rejected. Idempotent: num_tokens is set, not incremented.
+        """
+        spec_token_ids = scheduler_output.scheduled_spec_decode_tokens.get(req_id, ())
+        if not spec_token_ids:
+            return
+        start_index = self.input_batch.num_tokens_no_spec[req_index]
+        end_index = start_index + len(spec_token_ids)
+        assert end_index <= self.max_model_len, (f"Request {req_id} has {len(spec_token_ids)} drafts after "
+                                                 f"{start_index} tokens, past max_model_len {self.max_model_len}.")
+        self.input_batch.token_ids_cpu[req_index, start_index:end_index] = spec_token_ids
+        # NOTE(woosuk): `num_tokens` here may include spec tokens.
+        self.input_batch.num_tokens[req_index] = end_index
 
     @staticmethod
     def _check_readded_request_inputs(req_id: str, req_state: CachedRequestState, num_computed_tokens: int) -> None:
