@@ -47,6 +47,7 @@ _VALIDATED_ARCHS = (
 # Architectures the plugin serves natively after upstream moved them to the Transformers backend.
 _ADAPTED_ARCHS = (
     "Ernie4_5ForCausalLM",
+    "ExaoneForCausalLM",
     "IQuestCoderForCausalLM",
     "InternLM3ForCausalLM",
     "LLaMAForCausalLM",

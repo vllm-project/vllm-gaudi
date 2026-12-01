@@ -92,6 +92,8 @@ def register_model():
     for arch in ("LlamaForCausalLM", "LLaMAForCausalLM", "LlamaModel", "MistralModel", "InternLM3ForCausalLM",
                  "IQuestCoderForCausalLM"):
         ModelRegistry.register_model(arch, "vllm.model_executor.models.llama:LlamaForCausalLM")
+    # Same for EXAONE 3 (vllm-project/vllm#66416), through Llama with its weight and config names mapped.
+    ModelRegistry.register_model("ExaoneForCausalLM", "vllm_gaudi.models.exaone:ExaoneForCausalLM")
 
     import vllm_gaudi.models.gptoss_mxfp4  # noqa: F401
     import vllm_gaudi.models.qwen3_next  # noqa: F401

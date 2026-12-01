@@ -59,6 +59,13 @@ _run_mla_moe_load_generate_test() {
     echo "✅ Test with deepseek v2 lite passed."
 }
 
+# EXAONE 3.5: upstream serves it on the Transformers backend; the plugin maps it onto Llama
+_run_exaone3_load_generate_test() {
+    echo "➡️ Testing EXAONE-3.5-2.4B-Instruct..."
+    VLLM_SKIP_WARMUP=true python -u "${VLLM_GAUDI_PREFIX}/tests/full_tests/generate.py" --model LGAI-EXAONE/EXAONE-3.5-2.4B-Instruct --trust-remote-code
+    echo "✅ Test with EXAONE-3.5-2.4B-Instruct passed."
+}
+
 # Granite + INC test
 _run_granite_inc_load_generate_test() {
     echo "➡️ Testing granite-8b + inc with vllm-hpu plugin v1..."
@@ -662,7 +669,8 @@ run_load_generate_b_parallel() {
         _run_qwen3_vl_load_generate_test 1 \
         _run_mistral3_load_generate_test 1 \
         _run_granite_4_h_load_generate_test 1 \
-        _run_qwen3_inc_dynamic_load_generate_test 1
+        _run_qwen3_inc_dynamic_load_generate_test 1 \
+        _run_exaone3_load_generate_test 1
 }
 
 # Load and generate, the shortest single-card tests (1 card each)
