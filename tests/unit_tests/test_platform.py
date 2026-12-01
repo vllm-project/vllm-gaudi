@@ -718,6 +718,26 @@ def test_async_scheduling_is_disabled_with_pipeline_parallelism(pipeline_paralle
     assert vllm_config.scheduler_config.async_scheduling is expected
 
 
+@pytest.mark.parametrize(
+    "async_scheduling, pipeline_parallel_size, depth, refused",
+    [
+        (True, 1, 3, True),
+        (True, 1, 2, False),
+        (False, 1, 3, False),
+        # Pipeline parallelism turns async scheduling off, and the depth with it.
+        (True, 2, 3, False),
+    ])
+def test_async_scheduling_depth_above_2_is_refused(async_scheduling, pipeline_parallel_size, depth, refused):
+    """The HPU runner corrects async speculative decoding for one step in flight only."""
+    vllm_config = _engine_config(async_scheduling=async_scheduling, pipeline_parallel_size=pipeline_parallel_size)
+    vllm_config.scheduler_config.async_scheduling_depth = depth
+    if refused:
+        with pytest.raises(ValueError, match=f"HPU does not support: --async-scheduling-depth {depth} "):
+            _run_check_and_update_config(vllm_config)
+    else:
+        _run_check_and_update_config(vllm_config)
+
+
 @pytest.mark.parametrize("allowed_token_ids", [None, [1, 2]])
 def test_beam_search_step_with_allowlist_is_accepted(allowed_token_ids):
     from vllm.sampling_params import BeamSearchParams, SamplingParams

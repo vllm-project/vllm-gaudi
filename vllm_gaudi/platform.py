@@ -510,6 +510,14 @@ class HpuPlatform(Platform):
         # KV cache memory and never be used.
         if getattr(getattr(vllm_config, "cache_config", None), "use_replayssm", False):
             unsupported.append("ReplaySSM")
+        # vLLM PR #64145 lets more than one step run ahead of the one being processed. HPUModelRunner._async_spec_shift
+        # takes back the rejected drafts of the previous step only, so with more steps in flight the positions and KV
+        # slots of async speculative decoding drift. Without speculative decoding a depth above 2 is not validated.
+        scheduler_config = vllm_config.scheduler_config
+        depth = getattr(scheduler_config, "async_scheduling_depth", 2)
+        if scheduler_config.async_scheduling and depth > 2:
+            unsupported.append(f"--async-scheduling-depth {depth} (the async speculative decoding position correction "
+                               "covers one in-flight step only, and above 2 is not validated without it; use 2)")
         return unsupported
 
     @classmethod
