@@ -74,6 +74,8 @@ def _engine_kwargs(args: argparse.Namespace, role: str) -> dict:
     )
     if args.image:
         kwargs.update(limit_mm_per_prompt={"image": 1})
+    if args.pooling:
+        kwargs.update(runner="pooling")
     if role == "pp":
         kwargs.update(pipeline_parallel_size=args.pipeline_parallel_size,
                       tensor_parallel_size=args.tensor_parallel_size)
@@ -101,6 +103,15 @@ def _run_role(args: argparse.Namespace) -> None:
 
     llm = LLM(**_engine_kwargs(args, args.role))
     config = llm.llm_engine.vllm_config
+    if args.pooling:
+        embeddings = [o.outputs.embedding for o in llm.embed(_prompts(args))]
+        with open(args.out, "w") as f:
+            json.dump(
+                {
+                    "pipeline_parallel_size": config.parallel_config.pipeline_parallel_size,
+                    "embeddings": embeddings
+                }, f)
+        return
     params = SamplingParams(temperature=0.0, max_tokens=args.max_tokens, ignore_eos=True)
     outputs = llm.generate(_prompts(args), params)
     agree = _argmax_agreement(llm, args.score, _prompts(args)) if args.score else None
@@ -113,6 +124,13 @@ def _run_role(args: argparse.Namespace) -> None:
     }
     with open(args.out, "w") as f:
         json.dump(result, f)
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
+    norms = sum(x * x for x in a)**0.5 * sum(y * y for y in b)**0.5
+    # A zero embedding (a stage that got no real input) matches nothing.
+    return dot / norms if norms else 0.0
 
 
 def _argmax_agreement(llm, scored_run: str, sources: list) -> list[float]:
@@ -166,6 +184,10 @@ def main() -> None:
     parser.add_argument("--async-scheduling", action="store_true", help="request it (the HPU platform turns it off)")
     parser.add_argument("--chunked-prefill", action="store_true", help="add a prompt prefilled in several chunks")
     parser.add_argument("--image", action="store_true", help="add Qwen2.5-VL prompts with an image")
+    parser.add_argument("--pooling",
+                        action="store_true",
+                        help="embed the prompts instead and compare the embeddings with the reference's")
+    parser.add_argument("--min-cosine", type=float, default=0.99, help="minimum embedding cosine similarity")
     parser.add_argument("--max-tokens", type=int, default=64)
     parser.add_argument("--min-agree", type=float, default=0.9, help="minimum argmax-token fraction per request")
     parser.add_argument("--prefix-tokens", type=int, default=4, help="first tokens compared with the reference")
@@ -183,6 +205,13 @@ def main() -> None:
         return
 
     pp = _child(args, "pp")
+    if args.pooling:
+        reference = _child(args, "reference")
+        assert pp["pipeline_parallel_size"] == args.pipeline_parallel_size > 1, pp["pipeline_parallel_size"]
+        cosine = [_cosine(p, r) for p, r in zip(pp["embeddings"], reference["embeddings"], strict=True)]
+        print(f"PIPELINE_PARALLEL_POOLING_RESULT min_cosine={min(cosine):.5f}")
+        assert min(cosine) >= args.min_cosine, f"embeddings differ (min cosine {min(cosine):.5f} < {args.min_cosine})"
+        return
     reference = _child(args, "reference", ["--score", f"{args.out_prefix}.pp.json"])
     assert pp["pipeline_parallel_size"] == args.pipeline_parallel_size > 1, pp["pipeline_parallel_size"]
     # The HPU runner does not support async scheduling with pipeline parallelism: the platform turns it off.

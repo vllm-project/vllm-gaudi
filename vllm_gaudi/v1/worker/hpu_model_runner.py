@@ -5505,6 +5505,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 if token_type_ids is not None and len(token_type_ids) > 0:
                     model_kwargs["token_type_ids"] = token_type_ids
 
+                if not self.is_first_pp_rank:
+                    model_kwargs["intermediate_tensors"] = self._pp_recv_intermediate_tensors(input_ids, warmup_mode)
+
                 htorch.core.mark_step()
                 with set_forward_context(attn_metadata, self.vllm_config):
                     hidden_states = self.model.forward(
@@ -5513,6 +5516,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         **model_kwargs,
                     )
                 htorch.core.mark_step()
+                if not self.is_last_pp_rank:
+                    # The last PP rank pools.
+                    assert isinstance(hidden_states, IntermediateTensors)
+                    if not warmup_mode:
+                        get_pp_group().send_tensor_dict(hidden_states.tensors, all_gather_group=get_tp_group())
+                    continue
                 flattened = hidden_states.view(-1, hidden_states.shape[-1])
 
                 pooling_metadata = PoolingMetadata(prompt_lens=torch.tensor([num_scheduled_tokens]),
@@ -5529,6 +5538,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 req_ids_list.append(req_id)
                 pooler_output_list.append(pooled_output[0])
             htorch.core.mark_step()
+            if not self.is_last_pp_rank:
+                return self._non_last_pp_rank_output(scheduler_output, warmup_mode)
             pooler_output_list_cpu = [tensor.cpu() for tensor in pooler_output_list]
             assert_output_rows(req_ids_list, len(pooler_output_list_cpu))
             pooled_output = ModelRunnerOutput(
@@ -6277,7 +6288,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         """The step output of a PP rank that is not the last: only its KV connector state.
 
         The last rank samples. The scheduler sends the sampled token ids back to this rank in the next step's
-        scheduled_cached_reqs.new_token_ids, which _update_states reads.
+        scheduled_cached_reqs.new_token_ids, which _update_states reads. Pooling uses it too, but only without a KV
+        connector (refused at startup): the pooling path binds no connector metadata.
         """
         finished_sending, finished_recving = set[str](), set[str]()
         invalid_block_ids: set[int] = set()
