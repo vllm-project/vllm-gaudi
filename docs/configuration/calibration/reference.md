@@ -19,7 +19,7 @@ python -m vllm_gaudi.calibration [-v] COMMAND [options]
 | `print-config` | Print the INC configs `run` would write. |
 | `list-tasks` | List lm-eval tasks. |
 
-The global option `-v`/`--verbose` enables debug logging; it goes before the command. The exit code is `0` on success and `1` when a phase fails or the options are invalid; argument parsing errors exit with `2`.
+The global option `-v`/`--verbose` enables debug logging; it goes before the command. The exit code is `0` on success and `1` when a phase fails, the options are invalid, or a given file or directory cannot be read; argument parsing errors exit with `2`.
 
 ### `run`
 

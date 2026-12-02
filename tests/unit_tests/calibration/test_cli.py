@@ -85,6 +85,18 @@ def test_validation_error_exits_1(tmp_path):
     assert cli.main(["run", "m", "-o", str(tmp_path), "--tp", "2", "--unify-to-tp", "3"]) == 1
 
 
+@pytest.mark.parametrize("command", [
+    ["print-config", "m", "--device", "g3", "--measure-config", "{missing}/m.json"],
+    ["unify", "-m", "{missing}", "-r", "1"],
+    ["expand", "-m", "{missing}", "-w", "2"],
+    ["postprocess", "-m", "{missing}"],
+])
+def test_missing_path_is_an_error_not_a_traceback(tmp_path, caplog, command):
+    missing = str(tmp_path / "missing")
+    assert cli.main([arg.format(missing=missing) for arg in command]) == 1
+    assert "No such file or directory" in caplog.text
+
+
 def test_list_tasks_defaults(capsys):
     assert cli.main(["list-tasks", "--modality", "multimodal"]) == 0
     assert capsys.readouterr().out.split() == ["mmmu_val"]

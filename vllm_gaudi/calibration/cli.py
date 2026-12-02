@@ -416,6 +416,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         return COMMANDS[ns.command](ns)
-    except (CalibrationError, ValueError) as exc:
+    except (CalibrationError, ValueError, OSError) as exc:
         logger.error("%s", exc)
         return 1
