@@ -28,7 +28,7 @@ def register_model():
     # from and now serves both architectures through the Transformers modeling
     # backend. The override only added .contiguous() on the qk-norm reshape
     # views of the deleted HunYuanAttention, so it has nothing left to
-    # specialize.
+    # specialize. The platform refuses the Transformers backend at startup.
 
     from vllm_gaudi.models.minimax_m2 import HpuMiniMaxM2ForCausalLM  # noqa: F401
     ModelRegistry.register_model("MiniMaxM2ForCausalLM", "vllm_gaudi.models.minimax_m2:HpuMiniMaxM2ForCausalLM")
@@ -54,6 +54,7 @@ def register_model():
     # SeedOssForCausalLM is intentionally not overridden: upstream vLLM (#59701)
     # deleted vllm.model_executor.models.seed_oss and now serves it through the
     # Transformers modeling backend. Our subclass added nothing on top of it.
+    # The platform refuses the Transformers backend at startup.
 
     from vllm_gaudi.models.qwen3_moe import HpuQwen3MoeForCausalLM  # noqa: F401
     ModelRegistry.register_model("Qwen3MoeForCausalLM", "vllm_gaudi.models.qwen3_moe:HpuQwen3MoeForCausalLM")
@@ -85,11 +86,15 @@ def register_model():
     # Same for Qwen2 (vllm-project/vllm#66821), through upstream's native Qwen3 model.
     ModelRegistry.register_model("Qwen2ForCausalLM", "vllm_gaudi.models.qwen2:HpuQwen2ForCausalLM")
     ModelRegistry.register_model("Qwen2Model", "vllm_gaudi.models.qwen2:HpuQwen2ForCausalLM")
+    # Same for Qwen2-MoE (vllm-project/vllm#66827), through the HPU Qwen3-MoE model.
+    ModelRegistry.register_model("Qwen2MoeForCausalLM", "vllm_gaudi.models.qwen2_moe:HpuQwen2MoeForCausalLM")
     # Same for Llama (vllm-project/vllm#66547), whose native class upstream still ships; it also dropped the
     # LLaMAForCausalLM alias. InternLM3 and IQuestCoder used that class too until vllm-project/vllm#66416.
     for arch in ("LlamaForCausalLM", "LLaMAForCausalLM", "LlamaModel", "MistralModel", "InternLM3ForCausalLM",
                  "IQuestCoderForCausalLM"):
         ModelRegistry.register_model(arch, "vllm.model_executor.models.llama:LlamaForCausalLM")
+    # Same for EXAONE 3 (vllm-project/vllm#66416), through Llama with its weight and config names mapped.
+    ModelRegistry.register_model("ExaoneForCausalLM", "vllm_gaudi.models.exaone:ExaoneForCausalLM")
 
     import vllm_gaudi.models.gptoss_mxfp4  # noqa: F401
     import vllm_gaudi.models.qwen3_next  # noqa: F401

@@ -943,6 +943,35 @@ def _patch_gemma4_vision_rotary_embedding() -> None:
     rope_cls.forward = _hpu_gemma4_vision_rope_forward
 
 
+def _transformers_backend_build_refusal(backend_cls: str, vllm_config) -> str:
+    model_config = vllm_config.model_config
+    archs = ", ".join(getattr(model_config.hf_config, "architectures", None) or ["?"])
+    if getattr(model_config, "is_submodel_config", False):
+        what = f"the inner {archs} model of {model_config.model} ({model_config.architecture})"
+    else:
+        what = f"{model_config.model} ({archs})"
+    return f"HPU does not support: the Transformers modeling backend ({backend_cls}), which vLLM builds for {what}."
+
+
+def _hpu_refuse_transformers_backend(self, *, vllm_config, prefix: str = "") -> None:
+    raise ValueError(_transformers_backend_build_refusal(type(self).__name__, vllm_config))
+
+
+def _patch_transformers_backend_guard() -> None:
+    """Refuse to build any Transformers modeling backend model, before its weights load.
+
+    Its attention adapter assumes flattened tokens and fails on the HPU [batch, seq] layout. The platform refuses
+    top-level backend models at startup; this also catches inner models a native composite model builds on the
+    backend (e.g. a Gemma 1 text config inside PaliGemma). Every backend class (causal, MoE, multimodal, pooling,
+    MTP) runs Base.__init__ first, however the class was reached.
+    """
+    try:
+        from vllm.model_executor.models.transformers import base
+    except ImportError:
+        return
+    base.Base.__init__ = _hpu_refuse_transformers_backend
+
+
 def _patch_sdpa_attention_forward() -> None:
     """Replace transformers' ``sdpa_attention_forward`` with HPU-optimized version.
 
@@ -2084,6 +2113,7 @@ def apply() -> None:
         _patch_kimi_k3_hybrid_config()
         _patch_kimi_k3_arch()
         _patch_compressed_tensors_mxfp4()
+        _patch_transformers_backend_guard()
 
     _load_general_with_hpu_patches._hpu_patches_wrapper = True  # type: ignore[attr-defined]
     _plugins_mod.load_general_plugins = _load_general_with_hpu_patches

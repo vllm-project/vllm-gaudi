@@ -14,6 +14,8 @@ Covers:
   state rows mirror the shared block table), stays disabled for PD
   disaggregation, excludes granitemoehybrid, and always honors an explicit
   VLLM_COMPACT_GDN override.
+* Startup refusals: engine features the HPU runner would ignore, and models
+  vLLM resolves to the Transformers modeling backend.
 """
 import os
 import re
@@ -687,6 +689,28 @@ def test_replayssm_is_refused_at_startup(use_replayssm):
         _run_check_and_update_config(vllm_config)
 
 
+# Features the HPU runner does not wire for pipeline parallelism: (feature, enable).
+_UNSUPPORTED_WITH_PIPELINE_PARALLELISM = [
+    ("speculative decoding with pipeline parallelism", lambda c: setattr(c, "speculative_config", _spec_config())),
+    ("pooling models with pipeline parallelism", lambda c: setattr(c.model_config, "runner_type", "pooling")),
+    ("multimodal models with pipeline parallelism", lambda c: setattr(c.model_config, "is_multimodal_model", True)),
+]
+
+
+@pytest.mark.parametrize("pipeline_parallel_size", [1, 2])
+@pytest.mark.parametrize("feature, enable",
+                         _UNSUPPORTED_WITH_PIPELINE_PARALLELISM,
+                         ids=[f for f, _ in _UNSUPPORTED_WITH_PIPELINE_PARALLELISM])
+def test_features_without_pipeline_parallel_support_fail_at_startup(feature, enable, pipeline_parallel_size):
+    vllm_config = _engine_config(pipeline_parallel_size=pipeline_parallel_size)
+    enable(vllm_config)
+    if pipeline_parallel_size == 1:
+        _run_check_and_update_config(vllm_config)
+        return
+    with pytest.raises(ValueError, match=f"HPU does not support: {re.escape(feature)}\\."):
+        _run_check_and_update_config(vllm_config)
+
+
 @pytest.mark.parametrize("pipeline_parallel_size, expected", [(1, True), (2, False)])
 def test_async_scheduling_is_disabled_with_pipeline_parallelism(pipeline_parallel_size, expected):
     vllm_config = _engine_config(async_scheduling=True, pipeline_parallel_size=pipeline_parallel_size)
@@ -705,3 +729,97 @@ def test_beam_search_step_with_allowlist_is_accepted(allowed_token_ids):
     # An allowlist turns the step's top-k into exact-ID logprobs.
     assert params.logprob_token_ids == allowed_token_ids
     HpuPlatform.validate_request(None, params)
+
+
+def _tiny_hf_config(config_cls, architecture, **overrides):
+    fields = dict(vocab_size=128, hidden_size=64, intermediate_size=128, num_hidden_layers=2, num_attention_heads=4)
+    fields.update(overrides)
+    config = config_cls(**fields)
+    config.architectures = [architecture]
+    return config
+
+
+def _transformers_backend_cases():
+    from transformers import DeepseekV3Config, GemmaConfig, GPTJConfig, LlamaConfig, Olmo2Config, Qwen2MoeConfig
+
+    moe = dict(num_experts=4, num_experts_per_tok=2, moe_intermediate_size=32, shared_expert_intermediate_size=64)
+    mla = dict(n_routed_experts=4, num_experts_per_tok=2, moe_intermediate_size=32, first_k_dense_replace=1)
+    # SarvamMoE, SarvamMLA and A.X-K1 ship remote-code configs at the plugin's transformers cap; resolution only
+    # looks at the architecture, so a stock config of the same family stands in for them.
+    return {
+        "GPT-J": (_tiny_hf_config(GPTJConfig, "GPTJForCausalLM", n_embd=64, n_layer=2, n_head=4, rotary_dim=8), {}),
+        "SarvamMoE": (_tiny_hf_config(Qwen2MoeConfig, "SarvamMoEForCausalLM", **moe), {}),
+        "SarvamMLA": (_tiny_hf_config(DeepseekV3Config, "SarvamMLAForCausalLM", **mla), {}),
+        "A.X-K1": (_tiny_hf_config(DeepseekV3Config, "AXK1ForCausalLM", **mla), {}),
+        "Llama with --model-impl transformers": (_tiny_hf_config(LlamaConfig, "LlamaForCausalLM"), {
+            "model_impl": "transformers"
+        }),
+        # Pooling and classifier checkpoints of backend families: vLLM builds them from TransformersForCausalLM
+        # through its adapters, so using_transformers_backend() (which expects the pooling class) says no.
+        "GemmaModel": (_tiny_hf_config(GemmaConfig, "GemmaModel", head_dim=16), {}),
+        "GemmaForSequenceClassification": (_tiny_hf_config(GemmaConfig,
+                                                           "GemmaForSequenceClassification",
+                                                           head_dim=16,
+                                                           num_labels=1), {}),
+        "Olmo2ForSequenceClassification": (_tiny_hf_config(Olmo2Config, "Olmo2ForSequenceClassification",
+                                                           num_labels=1), {}),
+        "Gemma with --convert embed": (_tiny_hf_config(GemmaConfig, "GemmaForCausalLM", head_dim=16), {
+            "runner": "pooling",
+            "convert": "embed"
+        }),
+    }
+
+
+def _engine_config_for(tmp_path, hf_config, **model_kwargs):
+    from vllm.config import ModelConfig
+
+    from vllm_gaudi.models import register_model
+
+    register_model()
+    hf_config.save_pretrained(tmp_path)
+    vllm_config = _engine_config()
+    vllm_config.model_config = ModelConfig(model=str(tmp_path), skip_tokenizer_init=True, **model_kwargs)
+    return vllm_config
+
+
+@pytest.mark.parametrize("case", [
+    "GPT-J", "SarvamMoE", "SarvamMLA", "A.X-K1", "Llama with --model-impl transformers", "GemmaModel",
+    "GemmaForSequenceClassification", "Olmo2ForSequenceClassification", "Gemma with --convert embed"
+])
+def test_transformers_backend_is_refused_at_startup(tmp_path, case):
+    hf_config, model_kwargs = _transformers_backend_cases()[case]
+    vllm_config = _engine_config_for(tmp_path, hf_config, **model_kwargs)
+    arch = hf_config.architectures[0]
+    with pytest.raises(ValueError, match=f"HPU does not support: the Transformers modeling backend, .*{arch}"):
+        _run_check_and_update_config(vllm_config)
+
+
+def test_transformers_backend_moe_class_is_refused_with_a_dense_config(tmp_path):
+    """using_transformers_backend() expects the dense class when is_moe is False; the resolved class still counts."""
+    from transformers import LlamaConfig
+
+    vllm_config = _engine_config_for(tmp_path, _tiny_hf_config(LlamaConfig, "SarvamMoEForCausalLM"))
+    assert not vllm_config.model_config.using_transformers_backend()
+    with pytest.raises(ValueError, match="HPU does not support: the Transformers modeling backend, .*SarvamMoE"):
+        _run_check_and_update_config(vllm_config)
+
+
+@pytest.mark.parametrize("config_name, architecture", [("LlamaConfig", "LlamaForCausalLM"),
+                                                       ("Qwen2MoeConfig", "Qwen2MoeForCausalLM"),
+                                                       ("LlamaConfig", "LlamaForSequenceClassification")])
+def test_native_model_passes_transformers_backend_check(tmp_path, config_name, architecture):
+    import transformers
+
+    overrides = dict(num_experts=4, moe_intermediate_size=32) if "Moe" in config_name else {}
+    if "Sequence" in architecture:
+        overrides["num_labels"] = 1
+    vllm_config = _engine_config_for(tmp_path,
+                                     _tiny_hf_config(getattr(transformers, config_name), architecture, **overrides))
+    assert not vllm_config.model_config.using_transformers_backend()
+    _run_check_and_update_config(vllm_config)
+
+
+def test_paddleocr_vl_is_refused_at_startup():
+    """Its top-level class is native, so only the explicit check sees the backend language model."""
+    _assert_refused_at_startup("PaddleOCR-VL (its language model runs on the Transformers modeling backend)",
+                               lambda c: setattr(c.model_config, "architecture", "PaddleOCRVLForConditionalGeneration"))
