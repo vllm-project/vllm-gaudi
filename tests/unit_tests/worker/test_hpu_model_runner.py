@@ -1523,3 +1523,30 @@ def test_compact_gdn_state_idxs_private_slots(monkeypatch):
     assert idxs[0].tolist() == [5, 2, NUM_BLOCKS, NUM_BLOCKS]  # attention group reads its table
     assert idxs[1].tolist() == [2 * 2 + 0 + 1, 7 * 2 + 0 + 1, -1, -1]  # group offset 0
     assert idxs[2].tolist() == [2 * 2 + 1 + 1, 7 * 2 + 1 + 1, -1, -1]  # group offset 1
+
+
+def test_encoder_cache_is_reserved_only_on_the_first_pp_stage(monkeypatch):
+    """Only the first pipeline stage runs the encoder, so the later ones keep no KV cache memory for its cache."""
+    from vllm_gaudi.v1.worker import hpu_model_runner
+
+    monkeypatch.setattr(hpu_model_runner, "get_pp_group", lambda: SimpleNamespace(is_first_rank=False))
+    runner = HPUModelRunner.__new__(HPUModelRunner)
+    runner.supports_mm_inputs = True
+
+    assert runner.get_encoder_cache_bytes() == 0
+
+
+def test_encoder_cache_width_reads_the_model_behind_torch_compile():
+    """Without regional compilation the runner holds torch.compile(adapter); the width is on the model inside."""
+    from vllm_gaudi.v1.worker.hpu_model_runner import HpuModelAdapter
+
+    mm_model = torch.nn.Module()
+    mm_model.visual_dim, mm_model.multiscale_dim = 16, 48
+    adapter = HpuModelAdapter.__new__(HpuModelAdapter)
+    torch.nn.Module.__init__(adapter)
+    adapter.model = mm_model
+    runner = HPUModelRunner.__new__(HPUModelRunner)
+    runner.model_config = SimpleNamespace(get_inputs_embeds_size=lambda: 16)
+
+    for runner.model in (adapter, torch.compile(adapter)):
+        assert runner._encoder_output_width() == 64

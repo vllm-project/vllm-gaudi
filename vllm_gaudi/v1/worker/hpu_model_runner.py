@@ -1932,6 +1932,46 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         """
         self.encoder_cache.clear()
 
+    def get_encoder_cache_bytes(self) -> int:
+        """Return the device bytes to keep free of KV cache for the multimodal encoder cache.
+
+        Upstream reserves this in its profiling run, sized by the scheduler's encoder cache budget at the model's
+        multimodal embedding width, under the same conditions as here. The HPU profiling run executes no encoder,
+        so the size is computed instead.
+
+        Returns:
+            The bytes; 0 when this stage runs no encoder.
+        """
+        # Only the first pipeline stage runs the encoder.
+        if not self.supports_mm_inputs or not get_pp_group().is_first_rank:
+            return 0
+        mm_config = self.model_config.multimodal_config
+        if mm_config is None or mm_config.skip_mm_profiling:
+            return 0
+        from vllm.multimodal.encoder_budget import MultiModalBudget
+        budget = MultiModalBudget(self.vllm_config, self.mm_registry, enable_cache=False)
+        # Embedding-only inputs (every modality limit 0) skip the encoder.
+        if budget.get_encoder_budget() <= 0 or not budget.mm_max_toks_per_item:
+            return 0
+        width = self._encoder_output_width()
+        # The budget counts embeddings, but HPU caches the scattered placeholder tensor (mm_position.length rows)
+        # when is_embed is set, so the cache can take more than this.
+        num_bytes = budget.encoder_cache_size * width * get_dtype_size(self.model_config.dtype)
+        logger.info("Reserving %s of the KV cache memory for the multimodal encoder cache (%d tokens, width %d, %s)",
+                    format_bytes(num_bytes), budget.encoder_cache_size, width, self.model_config.dtype)
+        return num_bytes
+
+    def _encoder_output_width(self) -> int:
+        """Width of one encoder output row, as the encoder cache holds it."""
+        model = self.get_model()
+        # Without regional compilation the adapter is wrapped by torch.compile, which get_model() returns as is.
+        model = getattr(model, "_orig_mod", model)
+        if isinstance(model, HpuModelAdapter):
+            model = model.model
+        # Deepstack towers (Qwen3-VL and similar) return their multiscale features next to the main embedding.
+        width = getattr(model, "visual_dim", 0) + getattr(model, "multiscale_dim", 0)
+        return width or self.model_config.get_inputs_embeds_size()
+
     def _make_buffer(self, *size: Union[int, torch.SymInt], dtype: torch.dtype, numpy: bool = True) -> CpuGpuBuffer:
         return CpuGpuBuffer(*size, dtype=dtype, device=self.device, pin_memory=self.pin_memory, with_numpy=numpy)
 

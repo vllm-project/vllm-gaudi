@@ -679,6 +679,7 @@ class HPUWorker(WorkerBase):
         runner_kv_caches = []
         gc.collect()
         available = cache_size_bytes - dummy_block_headroom
+        available -= self.model_runner.get_encoder_cache_bytes()  # type: ignore[union-attr]
 
         # For hybrid models (attention + recurrent layers), the GPU
         # backend shares a single raw buffer across spec types via
