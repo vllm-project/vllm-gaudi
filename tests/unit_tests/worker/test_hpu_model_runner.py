@@ -10,7 +10,8 @@ from habana_frameworks.torch.utils.internal import is_lazy
 from vllm.model_executor.model_loader import get_model
 
 from vllm.model_executor.layers.attention import Attention
-from vllm.config import (CacheConfig, ModelConfig, ParallelConfig, SchedulerConfig, VllmConfig, set_current_vllm_config)
+from vllm.config import (CacheConfig, KVTransferConfig, ModelConfig, ParallelConfig, SchedulerConfig, VllmConfig,
+                         set_current_vllm_config)
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.utils.mem_constants import GiB_bytes
@@ -395,6 +396,53 @@ def test_align_and_pad_mrope_positions(model_runner, context_len, query_len, exp
     )
     positions = model_runner._align_and_pad_mrope_positions(["req_0"], [context_len], [query_len], (1, query_len), -1)
     assert positions.tolist() == expected
+
+
+@pytest.fixture
+def mrope_vllm_config(monkeypatch):
+    """The test config with M-RoPE on, current while the test runs (dist_init needs it)."""
+    monkeypatch.setattr(ModelConfig, "uses_mrope", property(lambda self: True))
+    vllm_config = get_vllm_config()
+    with set_current_vllm_config(vllm_config):
+        yield vllm_config
+
+
+def _pd_mrope_runner(vllm_config: VllmConfig, kv_role: str, prompt_positions: torch.Tensor,
+                     prompt_delta: int) -> HPUModelRunner:
+    """A runner on one side of P/D, whose model returns the given prompt positions and delta."""
+    vllm_config.kv_transfer_config = KVTransferConfig(kv_connector="NixlConnector", kv_role=kv_role)
+    model_config = vllm_config.model_config
+    environment.set_vllm_config(vllm_config)
+    vllm_config.compilation_config.static_forward_context["layer.0"] = Attention(
+        model_config.get_num_kv_heads(vllm_config.parallel_config), model_config.get_head_size(), 0.1)
+    runner = HPUModelRunner(vllm_config, DEVICE)
+    initialize_kv_cache(runner)
+    runner.model = SimpleNamespace(model=SimpleNamespace(
+        get_mrope_input_positions=lambda token_ids, mm_features: (prompt_positions.clone(), prompt_delta)))
+    return runner
+
+
+def test_pd_decode_applies_the_mrope_position_delta_of_the_prefill(mrope_vllm_config, dist_init):
+    """A decode instance that gets the prompt without its image places it with the prefill instance's delta."""
+    runner = _pd_mrope_runner(mrope_vllm_config, "kv_consumer", torch.arange(3).expand(3, -1), 0)
+    params = SamplingParams(extra_args={"kv_transfer_params": {"mrope_position_delta": -1}})
+
+    runner._update_states(_new_request_step("req_0", [1, 2, 3], params))
+
+    assert runner.requests["req_0"].mrope_positions.tolist() == [[0, 0, 1]] * 3
+    assert runner.requests["req_0"].mrope_position_delta == -1
+
+
+def test_pd_prefill_reports_the_mrope_position_delta(mrope_vllm_config, dist_init):
+    """A prefill instance reports each new request's delta once, in its step's KVConnectorOutput."""
+    runner = _pd_mrope_runner(mrope_vllm_config, "kv_producer", torch.tensor([[0, 1, 1]] * 3), -1)
+    step = _new_request_step("req_0", [1, 2, 3], SamplingParams())
+
+    runner._update_states(step)
+
+    output = runner._non_last_pp_rank_output(step, warmup_mode=True)
+    assert output.kv_connector_output.mrope_position_deltas == {"req_0": -1}
+    assert runner._take_mrope_position_deltas() is None
 
 
 class _ReadyEvent:
