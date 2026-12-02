@@ -12,6 +12,7 @@ from vllm.platforms import Platform, PlatformEnum
 from vllm_gaudi.extension.runtime import get_config
 from vllm_gaudi.extension.logger import logger as init_logger
 from vllm_gaudi.kimi_k3_gate import is_kimi_k3_vllm_config, kimi_k3_seen, mark_kimi_k3_seen
+from vllm_gaudi.v1.spec_decode.methods import uses_eagle_proposer
 
 
 class _KimiK3OnlyList:
@@ -69,6 +70,28 @@ def is_qwen3_5_hybrid_model(model_config: Optional[ModelConfig]) -> bool:
         architectures.add(architecture)
 
     return any(arch in QWEN3_5_HYBRID_ARCHS for arch in architectures)
+
+
+def _uses_transformers_backend(model_config) -> bool:
+    """Whether vLLM resolved the model to a Transformers modeling backend class.
+
+    Checks the class vLLM resolved rather than ModelConfig.using_transformers_backend(): that compares against the
+    class name it expects from is_moe and the runner, so it says no for MoE-mapped architectures with a dense config
+    and for pooling or classifier checkpoints built from TransformersForCausalLM through the adapters.
+    """
+    from vllm.model_executor.models.registry import _TRANSFORMERS_BACKEND_MODELS
+
+    model_info = getattr(model_config, "_model_info", None)
+    return getattr(model_info, "architecture", None) in _TRANSFORMERS_BACKEND_MODELS
+
+
+def _transformers_backend_refusal(model_config) -> str:
+    archs = ", ".join(getattr(model_config.hf_config, "architectures", None) or [model_config.architecture])
+    if model_config.model_impl == "transformers":
+        how = "requested with --model-impl transformers"
+    else:
+        how = "no native HPU model"
+    return f"the Transformers modeling backend, which vLLM uses for {model_config.model} ({archs}; {how})"
 
 
 class HpuPlatform(Platform):
@@ -225,7 +248,7 @@ class HpuPlatform(Platform):
                 cache_config.block_size,
             )
             cache_config.block_size = 128
-            if cache_config.mamba_cache_mode == "align":
+            if cache_config.enable_prefix_caching:
                 cache_config.mamba_block_size = 128
         # Hybrid GDN/Mamba models: upstream HybridAttentionMambaModelConfig
         # already ran and computed block_size / mamba_page_size_padded for
@@ -302,21 +325,19 @@ class HpuPlatform(Platform):
         if get_config().VLLM_CONTIGUOUS_PA:
             logger.warning("Using Contiguous PA, disabling prefix caching")
             vllm_config.cache_config.enable_prefix_caching = False
+            if vllm_config.model_config.is_hybrid:
+                # The model config hooks ran with prefix caching on and sized
+                # Mamba blocks for it; without it vLLM keeps one per sequence.
+                vllm_config.cache_config.mamba_block_size = vllm_config.model_config.max_model_len
             if vllm_config.model_config.get_sliding_window():
                 logger.info("Contiguous paged attention is enabled; sliding-window layers "
                             "will use indexed KV-cache fetches.")
 
-        if (vllm_config.cache_config.enable_prefix_caching and vllm_config.cache_config.mamba_cache_mode == "all"):
-            vllm_config.cache_config.mamba_cache_mode = "align"
-            logger.info("[HPU] Overriding mamba_cache_mode from 'all' to 'align' "
-                        "to ensure block-aligned chunked prefill splits.")
-
         if (vllm_config.model_config is not None and vllm_config.model_config.is_hybrid):
             logger.debug(
                 "[HPU] Hybrid model cache config: block_size=%s, "
-                "mamba_block_size=%s, mamba_cache_mode=%s, "
-                "enable_prefix_caching=%s", cache_config.block_size, getattr(cache_config, "mamba_block_size", None),
-                getattr(cache_config, "mamba_cache_mode", None), cache_config.enable_prefix_caching)
+                "mamba_block_size=%s, enable_prefix_caching=%s", cache_config.block_size,
+                getattr(cache_config, "mamba_block_size", None), cache_config.enable_prefix_caching)
 
         if compilation_config.mode != CompilationMode.NONE:
             logger.info("[HPU] Forcing CompilationMode.NONE "
@@ -343,7 +364,7 @@ class HpuPlatform(Platform):
         # decoding runs with synchronous scheduling.
         spec_config = vllm_config.speculative_config
         if spec_config is not None and vllm_config.scheduler_config.async_scheduling and not (
-                cls._async_spec_decode_enabled(vllm_config) and spec_config.use_eagle()
+                cls._async_spec_decode_enabled(vllm_config) and uses_eagle_proposer(spec_config)
                 and spec_config.num_speculative_tokens == 1):
             vllm_config.scheduler_config.async_scheduling = False
         # Since the Model Runner V1 removal (vLLM aac1b2a4f3) vLLM enables async scheduling for pipeline
@@ -418,6 +439,16 @@ class HpuPlatform(Platform):
             unsupported.append("watermarking")
         if getattr(parallel_config, "prefill_context_parallel_size", 1) > 1:
             unsupported.append("prefill context parallel")
+        # The HPU runner passes intermediate tensors between pipeline stages on the generation path only: the
+        # pooling forward and the speculative decoding drafters do not. Multimodal models fail to load on later
+        # stages (weights of modules that stage does not load are left on the meta device).
+        if getattr(parallel_config, "pipeline_parallel_size", 1) > 1:
+            if spec is not None:
+                unsupported.append("speculative decoding with pipeline parallelism")
+            if getattr(model_config, "runner_type", None) == "pooling":
+                unsupported.append("pooling models with pipeline parallelism")
+            if getattr(model_config, "is_multimodal_model", False):
+                unsupported.append("multimodal models with pipeline parallelism")
         if spec is not None:
             from vllm.v1.worker.gpu.spec_decode.xpress.config import XPressSpeculatorConfig
 
@@ -446,26 +477,48 @@ class HpuPlatform(Platform):
                 }
                 if draft_archs & candidate_head_archs:
                     unsupported.append("DFlash candidate-head drafts")
+                # Anchor-first drafts (vLLM PR #68827) run one query per draft token. Only the Model Runner V2
+                # speculator implements that layout; the vendored V1 proposer does not, so it would propose wrong
+                # drafts.
+                if getattr(spec.speculator_config, "sample_from_anchor", False):
+                    unsupported.append("anchor-first DFlash drafts")
         if getattr(model_config, "is_diffusion", False):
             unsupported.append("diffusion models")
         if getattr(parallel_config, "enable_batch_sharded_sampling", False):
             unsupported.append("batch-sharded sampling")
         if getattr(model_config, "architecture", None) in ("Step5ForCausalLM", "Step5ForConditionalGeneration"):
             unsupported.append("Step5")
+        # The Transformers backend's attention adapter assumes flattened tokens and fails in warmup on the HPU
+        # [batch, seq] layout. Architectures upstream moved there that HPU serves get a native class in
+        # vllm_gaudi/models.
+        if _uses_transformers_backend(model_config):
+            unsupported.append(_transformers_backend_refusal(model_config))
+        # PaddleOCR-VL is native at the top level but builds its language model as TransformersForCausalLM
+        # (vLLM PR #69087), which the check above cannot see.
+        if getattr(model_config, "architecture", None) == "PaddleOCRVLForConditionalGeneration":
+            unsupported.append("PaddleOCR-VL (its language model runs on the Transformers modeling backend)")
         # Its block-bidirectional PrefixLM mask is built only by the Model Runner V2 model state (vLLM PR #63114);
         # the HPU runner would serve it with causal attention.
         if getattr(model_config, "architecture", None) == "Qwen3_5ForSlotDecision":
             unsupported.append("Qwen3.5 slot decision models")
+        # Only the Model Runner V2 and CPU runners mask these tokens out of the logits (vLLM PR #68976); the HPU
+        # runner would still sample them.
+        if getattr(model_config, "masked_token_ids", None):
+            unsupported.append("masked token ids")
+        # ReplaySSM keeps extra decode-input rings in the mamba state (vLLM PR #62004 allows it for the Qwen3.5
+        # GatedDeltaNet models). The HPU GDN and Mamba2 layers read only the plain state, so the rings would take
+        # KV cache memory and never be used.
+        if getattr(getattr(vllm_config, "cache_config", None), "use_replayssm", False):
+            unsupported.append("ReplaySSM")
         return unsupported
 
     @classmethod
     def validate_request(cls, processed_inputs, params) -> None:
         """Reject per-request logprob features the HPU model runner does not implement.
 
-        vLLM refused the prompt-logprob ones and beam search allowlists for Model Runner V1 itself; without it,
-        they would be accepted and ignored. Exact-ID sample logprobs (``logprob_token_ids``) were never read on
-        HPU: such a request gets an empty or partial logprobs list. Beam search allowlists set that field for each
-        step, so this check covers them too.
+        vLLM refused the prompt-logprob ones for Model Runner V1 itself; without it, they would be accepted and
+        ignored. logprobs=-1 (the full vocabulary) has no output path on HPU: alone it crashes the engine, and next
+        to a request with a top-k or logprob_token_ids it gets that request's columns instead.
         """
         from vllm.exceptions import VLLMValidationError
         from vllm.sampling_params import SamplingParams
@@ -475,13 +528,14 @@ class HpuPlatform(Platform):
         unsupported = {
             "prompt_logprob_token_ids": getattr(params, "prompt_logprob_token_ids", None) is not None,
             "prompt_logprob_start": getattr(params, "prompt_logprob_start", None) not in (None, 0),
-            "logprob_token_ids": bool(getattr(params, "logprob_token_ids", None)),
         }
-        # Callers may not have set the field themselves.
-        hints = {"logprob_token_ids": " (beam search allowed_token_ids and generative scoring label_token_ids set it)"}
         for name, is_set in unsupported.items():
             if is_set:
-                raise VLLMValidationError(f"{name} is not supported on HPU{hints.get(name, '')}.", parameter=name)
+                raise VLLMValidationError(f"{name} is not supported on HPU.", parameter=name)
+        if params.logprobs == -1:
+            raise VLLMValidationError("logprobs=-1 (the full vocabulary) is not supported on HPU.",
+                                      parameter="logprobs",
+                                      value=-1)
 
     @classmethod
     def _maybe_disable_chunked_mm_input(cls, vllm_config: "VllmConfig") -> None:
@@ -559,7 +613,7 @@ class HpuPlatform(Platform):
                     alignment = 16
                 attn_block_size = alignment * cdiv(mamba_page_size, alignment * attn_1tok)
                 cache_config.block_size = attn_block_size
-                if cache_config.mamba_cache_mode == "align":
+                if cache_config.enable_prefix_caching:
                     cache_config.mamba_block_size = attn_block_size
                 logger.info(
                     "Setting granitemoehybrid block_size to %d tokens "
@@ -594,21 +648,7 @@ class HpuPlatform(Platform):
             # VllmConfig.__post_init__, including pickle deserialization in
             # MultiprocExecutor IPC) will not reset block_size.
             cache_config.user_specified_block_size = True
-            super().update_block_size_for_backend(vllm_config)
-        else:
-            super().update_block_size_for_backend(vllm_config)
-            # Upstream keeps vLLM's default block size (16) when a model has
-            # more than one attention backend and every backend accepts it.
-            # Llama-4 does: full attention plus a chunked-local subclass.
-            # check_and_update_config already set 128, and the HPU runner
-            # snapshots that value before this method runs. Leaving 16 here
-            # allocates the KV cache at 16 tokens per block while prompt
-            # attention still unflattens with 128.
-            from vllm.config.cache import CacheConfig
-            if (not cache_config.user_specified_block_size
-                    and cache_config.block_size == CacheConfig.DEFAULT_BLOCK_SIZE):
-                logger.info("Restoring HPU block_size to 128 after multi-backend default selection.")
-                cache_config.block_size = 128
+        super().update_block_size_for_backend(vllm_config)
 
     @classmethod
     def is_pin_memory_available(cls):
@@ -706,6 +746,11 @@ class HpuPlatform(Platform):
         in the worker process (via init_device) and therefore cannot inform env
         defaults applied here at engine-construction time. An explicitly set
         VLLM_COMPACT_GDN always takes precedence over auto-detection.
+
+        Prefix caching is compatible: under prefix caching the compact GDN
+        state rows mirror the shared block table instead of per-request
+        private slots (see HPUModelRunner.prepare_mamba_state_idxs). Only
+        PD disaggregated serving remains an auto-disable.
         """
         explicit = os.environ.get('VLLM_COMPACT_GDN')
         if explicit is not None:
@@ -725,11 +770,10 @@ class HpuPlatform(Platform):
             return False
         if num_gdn <= 0:
             return False
-        # Compact-GDN is auto-disabled for PD-disaggregated serving and prefix caching.
-        if getattr(vllm_config, 'kv_transfer_config', None) is not None:
-            return False
-        cache_config = getattr(vllm_config, 'cache_config', None)
-        return not getattr(cache_config, 'enable_prefix_caching', False)
+        # Compact-GDN is auto-disabled for PD-disaggregated serving only;
+        # prefix caching is compatible (the state rows mirror the shared
+        # block table instead of per-request private slots).
+        return getattr(vllm_config, 'kv_transfer_config', None) is None
 
     @classmethod
     def _maybe_disable_synapse_input_reuse(cls, vllm_config: VllmConfig) -> None:

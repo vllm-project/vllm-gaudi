@@ -943,6 +943,35 @@ def _patch_gemma4_vision_rotary_embedding() -> None:
     rope_cls.forward = _hpu_gemma4_vision_rope_forward
 
 
+def _transformers_backend_build_refusal(backend_cls: str, vllm_config) -> str:
+    model_config = vllm_config.model_config
+    archs = ", ".join(getattr(model_config.hf_config, "architectures", None) or ["?"])
+    if getattr(model_config, "is_submodel_config", False):
+        what = f"the inner {archs} model of {model_config.model} ({model_config.architecture})"
+    else:
+        what = f"{model_config.model} ({archs})"
+    return f"HPU does not support: the Transformers modeling backend ({backend_cls}), which vLLM builds for {what}."
+
+
+def _hpu_refuse_transformers_backend(self, *, vllm_config, prefix: str = "") -> None:
+    raise ValueError(_transformers_backend_build_refusal(type(self).__name__, vllm_config))
+
+
+def _patch_transformers_backend_guard() -> None:
+    """Refuse to build any Transformers modeling backend model, before its weights load.
+
+    Its attention adapter assumes flattened tokens and fails on the HPU [batch, seq] layout. The platform refuses
+    top-level backend models at startup; this also catches inner models a native composite model builds on the
+    backend (e.g. a Gemma 1 text config inside PaliGemma). Every backend class (causal, MoE, multimodal, pooling,
+    MTP) runs Base.__init__ first, however the class was reached.
+    """
+    try:
+        from vllm.model_executor.models.transformers import base
+    except ImportError:
+        return
+    base.Base.__init__ = _hpu_refuse_transformers_backend
+
+
 def _patch_sdpa_attention_forward() -> None:
     """Replace transformers' ``sdpa_attention_forward`` with HPU-optimized version.
 
@@ -1737,12 +1766,14 @@ def _patch_kimi_k3_arch() -> None:
 
 
 def _patch_kimi_k3_video() -> None:
-    """Add the video modality to the Kimi-K3 model (K3 only, see ``vllm_gaudi/models/kimi_k3_video.py``).
+    """Would add the video modality to the Kimi-K3 model (K3 only, see ``vllm_gaudi/models/kimi_k3_video.py``).
 
-    Depends on the K3 model registration of ``_patch_kimi_k3_arch``.
+    Not installed since vLLM PR #69584: the K3 processor matches placeholders on token ids only and encodes only the
+    image placeholder on its own, so the video placeholder merges with its neighbours, and chat video parts reach the
+    checkpoint encoder, which cannot render them. Without the modality K3 serves images only, as upstream, and
+    upstream refuses video inputs with its per-prompt limit check. ``install_kimi_k3_video`` stays for the port.
     """
-    from vllm_gaudi.models.kimi_k3_video import install_kimi_k3_video
-    install_kimi_k3_video()
+    return
 
 
 def _hpu_mxfp4_routed_apply(layer, x, topk_weights, topk_ids, group_size):
@@ -1968,6 +1999,8 @@ def _patch_sampling_params_spec_decode() -> None:
     vLLM #67061 deleted ``SamplingParams._validate_spec_decode`` because Model Runner V2 now applies both to drafts.
     The HPU runner does not: with speculative decoding its logits processors are min_tokens only, so such a request
     would be accepted and the two parameters silently ignored. This restores the deleted check where it ran.
+
+    ``logprob_token_ids`` is rejected there too: the HPU rejection sampler returns only top-k logprobs.
     """
     from vllm.exceptions import VLLMValidationError
     from vllm.sampling_params import _SAMPLING_EPS, SamplingParams
@@ -1979,9 +2012,17 @@ def _patch_sampling_params_spec_decode() -> None:
     @functools.wraps(original_verify)
     def _hpu_verify(self, model_config, speculative_config, *args, **kwargs):
         original_verify(self, model_config, speculative_config, *args, **kwargs)
-        if speculative_config is not None and (self.min_p > _SAMPLING_EPS or self.logit_bias):
+        if speculative_config is None:
+            return
+        if self.min_p > _SAMPLING_EPS or self.logit_bias:
             raise VLLMValidationError("The min_p and logit_bias sampling parameters are not supported with "
                                       "speculative decoding on HPU.")
+        if self.logprob_token_ids:
+            # Callers may not have set it themselves.
+            raise VLLMValidationError(
+                "logprob_token_ids is not supported with speculative decoding on HPU (beam search "
+                "allowed_token_ids and generative scoring label_token_ids set it).",
+                parameter="logprob_token_ids")
 
     _hpu_verify._hpu_spec_decode_check = True  # type: ignore[attr-defined]
     SamplingParams.verify = _hpu_verify
@@ -2072,6 +2113,7 @@ def apply() -> None:
         _patch_kimi_k3_hybrid_config()
         _patch_kimi_k3_arch()
         _patch_compressed_tensors_mxfp4()
+        _patch_transformers_backend_guard()
 
     _load_general_with_hpu_patches._hpu_patches_wrapper = True  # type: ignore[attr-defined]
     _plugins_mod.load_general_plugins = _load_general_with_hpu_patches

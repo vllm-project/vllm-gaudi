@@ -38,6 +38,13 @@ _run_basic_load_generate_test() {
     echo "✅ Test with basic model passed."
 }
 
+# Qwen2-MoE: upstream serves it on the Transformers backend; the plugin builds it with the HPU Qwen3-MoE model
+_run_qwen2_moe_load_generate_test() {
+    echo "➡️ Testing Qwen1.5-MoE-A2.7B..."
+    VLLM_SKIP_WARMUP=true python -u "${VLLM_GAUDI_PREFIX}/tests/full_tests/generate.py" --model Qwen/Qwen1.5-MoE-A2.7B
+    echo "✅ Test with Qwen1.5-MoE-A2.7B passed."
+}
+
 # Tensor parallel size 2
 _run_tp2_load_generate_test() {
     echo "➡️ Testing tensor parallel size 2 with vllm-hpu plugin v1..."
@@ -45,11 +52,26 @@ _run_tp2_load_generate_test() {
     echo "✅ Test with tensor parallel size 2 passed."
 }
 
+# Pipeline parallel size 2: generations scored against a single-stage engine (2 cards)
+_run_pp2_generate_test() {
+    echo "➡️ Testing pipeline parallel size 2..."
+    VLLM_SKIP_WARMUP=true python -u "${VLLM_GAUDI_PREFIX}/tests/full_tests/pipeline_parallel.py" --chunked-prefill
+    VLLM_SKIP_WARMUP=true python -u "${VLLM_GAUDI_PREFIX}/tests/full_tests/pipeline_parallel.py" --async-scheduling
+    echo "✅ Test with pipeline parallel size 2 passed."
+}
+
 # MLA and MoE test
 _run_mla_moe_load_generate_test() {
     echo "➡️ Testing MLA and MoE with vllm-hpu plugin v1..."
     VLLM_SKIP_WARMUP=true python -u "${VLLM_GAUDI_PREFIX}/tests/full_tests/generate.py" --model deepseek-ai/DeepSeek-V2-Lite-Chat --trust-remote-code
     echo "✅ Test with deepseek v2 lite passed."
+}
+
+# EXAONE 3.5: upstream serves it on the Transformers backend; the plugin maps it onto Llama
+_run_exaone3_load_generate_test() {
+    echo "➡️ Testing EXAONE-3.5-2.4B-Instruct..."
+    VLLM_SKIP_WARMUP=true python -u "${VLLM_GAUDI_PREFIX}/tests/full_tests/generate.py" --model LGAI-EXAONE/EXAONE-3.5-2.4B-Instruct --trust-remote-code
+    echo "✅ Test with EXAONE-3.5-2.4B-Instruct passed."
 }
 
 # Granite + INC test
@@ -641,7 +663,8 @@ run_load_generate_a_parallel() {
         _run_llama3_70b_inc_dynamic_quant_load_generate_test 1 \
         _run_gptq_load_generate_test 1 \
         _run_deepseek_v2_inc_load_generate_test 1 \
-        _run_qwen2_5_vl_load_generate_test 1
+        _run_qwen2_5_vl_load_generate_test 1 \
+        _run_qwen2_moe_load_generate_test 1
 }
 
 # Load and generate, single-card tests (1 card each)
@@ -654,7 +677,8 @@ run_load_generate_b_parallel() {
         _run_qwen3_vl_load_generate_test 1 \
         _run_mistral3_load_generate_test 1 \
         _run_granite_4_h_load_generate_test 1 \
-        _run_qwen3_inc_dynamic_load_generate_test 1
+        _run_qwen3_inc_dynamic_load_generate_test 1 \
+        _run_exaone3_load_generate_test 1
 }
 
 # Load and generate, the shortest single-card tests (1 card each)
@@ -670,12 +694,13 @@ run_load_generate_c_parallel() {
         _run_basic_load_generate_test 1
 }
 
-# Load and generate: w4a16 (1 card), TP=2 (2 cards), DeepSeek-V2 INC dynamic TP=2 (2 cards)
+# Load and generate: w4a16 (1 card), TP=2 (2 cards), DeepSeek-V2 INC dynamic TP=2 (2 cards), PP=2 (2 cards)
 run_load_generate_tp_parallel() {
     _run_parallel_on_card_slices load_generate_tp \
         _run_compressed_w4a16_channelwise_load_generate_test 1 \
         _run_tp2_load_generate_test 2 \
-        _run_deepseek_v2_inc_dynamic_tp2_load_generate_test 2
+        _run_deepseek_v2_inc_dynamic_tp2_load_generate_test 2 \
+        _run_pp2_generate_test 2
 }
 
 # GSM8K on DeepSeek-V2-Lite (1 card), Qwen3-30B-A3B (TP=2), granite and granite async (1 card each)
@@ -740,12 +765,46 @@ run_async_penalty_consistency_test() {
     echo "✅ Test async-scheduling penalty consistency passed."
 }
 
+# Exact-ID sample logprobs (logprob_token_ids, beam search allowlists) in mixed batches, sync and async scheduling,
+# eager and with the compiled sampler. The speculative decoding refusal runs on its own: it needs a second engine.
+run_logprob_token_ids_test() {
+    echo "➡️ Testing logprob_token_ids..."
+    VLLM_SKIP_WARMUP=true \
+    pytest -v -s "${VLLM_GAUDI_PREFIX}/tests/full_tests/test_logprob_token_ids.py" -k "not spec_decode"
+    LOGPROB_TOKEN_IDS_ENFORCE_EAGER=0 VLLM_SKIP_WARMUP=true \
+    pytest -v -s "${VLLM_GAUDI_PREFIX}/tests/full_tests/test_logprob_token_ids.py" -k "not spec_decode"
+    VLLM_SKIP_WARMUP=true \
+    pytest -v -s "${VLLM_GAUDI_PREFIX}/tests/full_tests/test_logprob_token_ids.py" -k spec_decode
+    echo "✅ Test logprob_token_ids passed."
+}
+
+# thinking_token_budget ends the reasoning (sync, async, ngram spec decode)
+run_thinking_token_budget_test() {
+    echo "➡️ Testing thinking_token_budget..."
+    local mode
+    # One process per mode: the test runs its engine in-process.
+    for mode in sync async ngram ngram_async; do
+        THINKING_BUDGET_TEST_MODE="$mode" VLLM_SKIP_WARMUP=true \
+        pytest -v -s "${VLLM_GAUDI_PREFIX}/tests/full_tests/test_thinking_token_budget.py"
+    done
+    echo "✅ Test thinking_token_budget passed."
+}
+
 # min_tokens, logit_bias and min_p reach the logits processors (sync and async scheduling)
 run_logits_processor_params_test() {
     echo "➡️ Testing min_tokens, logit_bias and min_p..."
     VLLM_SKIP_WARMUP=true \
     pytest -v -s "${VLLM_GAUDI_PREFIX}/tests/full_tests/test_logits_processor_params.py"
     echo "✅ Test min_tokens, logit_bias and min_p passed."
+}
+
+# A failed synchronous KV load: recomputed (sync and async scheduling) or failed, per kv_load_failure_policy
+run_kv_load_failure_recovery_test() {
+    echo "➡️ Testing recovery from a failed KV load..."
+    VLLM_SKIP_WARMUP=true python -u "${VLLM_GAUDI_PREFIX}/tests/full_tests/kv_load_failure_recovery.py"
+    VLLM_SKIP_WARMUP=true python -u "${VLLM_GAUDI_PREFIX}/tests/full_tests/kv_load_failure_recovery.py" --async-scheduling
+    VLLM_SKIP_WARMUP=true python -u "${VLLM_GAUDI_PREFIX}/tests/full_tests/kv_load_failure_recovery.py" --async-scheduling --policy fail
+    echo "✅ Test recovery from a failed KV load passed."
 }
 
 # Upstream's own async-scheduler suite, run against HPUAsyncScheduler so the
@@ -806,6 +865,7 @@ launch_all_tests() {
     # _run_gemma3_load_generate_test
     _run_basic_load_generate_test
     _run_tp2_load_generate_test
+    _run_pp2_generate_test
     _run_mla_moe_load_generate_test
     _run_granite_inc_load_generate_test
     _run_deepseek_v2_inc_load_generate_test
@@ -851,7 +911,10 @@ launch_all_tests() {
     run_cpu_offloading_test
     run_offloading_connector_test
     run_async_penalty_consistency_test
+    run_logprob_token_ids_test
+    run_thinking_token_budget_test
     run_logits_processor_params_test
+    run_kv_load_failure_recovery_test
     run_upstream_async_scheduler_gate
     run_sleep_mode_test
     run_online_model_swap_test

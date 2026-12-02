@@ -96,6 +96,7 @@ def test_llama_lora(llama32_lora_files):
     llm = vllm.LLM(
         MODEL_PATH,
         enable_lora=True,
+        enable_lora_embedding_modules=True,
         # also test odd max_num_seqs
         max_num_seqs=7,
         max_model_len=1024,

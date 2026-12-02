@@ -25,7 +25,7 @@ Before you start, ensure that your environment meets the following requirements:
 
 - Ubuntu 22.04 or 24.04, Red Hat Enterprise Linux (RHEL) 9.4 or 9.6
 - Python 3.10
-- Intel® Gaudi® 2 or 3 AI accelerator
+- Intel® Gaudi® 3 AI accelerator
 - Intel® Gaudi® software version {{ VERSION }} or later
 
 Additionally, ensure that the Intel® Gaudi® execution environment is properly set up. If
@@ -93,7 +93,7 @@ Follow these steps to run the vLLM server or launch benchmarks on Gaudi using Do
     ```bash
     MODEL="Qwen/Qwen2.5-14B-Instruct" \
     HF_TOKEN="<your huggingface token>" \
-    DOCKER_IMAGE="vault.habana.ai/gaudi-docker/{{ VERSION }}/ubuntu24.04/habanalabs/vllm-{{ VLLM_VERSION }}-ptupstream-{{ PT_VERSION }}:latest"
+    DOCKER_IMAGE="intel/gaudi-vllm:{{ VERSION }}-{{ SYNAPSE_REVISION }}-vllm-{{ VLLM_VERSION }}-ptupstream-{{ PT_VERSION }}-ubuntu24.04"
     ```
 
 6. Run the vLLM server using Docker Compose.

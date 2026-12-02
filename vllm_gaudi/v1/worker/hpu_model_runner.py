@@ -93,7 +93,8 @@ from vllm_gaudi.v1._vendored.sample.metadata import SamplingMetadata
 from vllm.v1.worker.utils import bind_kv_cache, add_kv_sharing_layers_to_kv_cache_groups
 from vllm.v1.utils import CpuGpuBuffer
 from vllm_gaudi.v1.worker.hpu_input_batch import InputBatch, CachedRequestState, splice_placeholders
-from vllm.distributed.parallel_state import get_pp_group, get_dp_group
+from vllm.distributed.parallel_state import get_pp_group, get_dp_group, get_tp_group
+from vllm.sequence import IntermediateTensors
 from vllm.model_executor.models.interfaces import (supports_eagle3, supports_transcription)
 from vllm.model_executor.models.interfaces_base import (VllmModelForPooling, is_pooling_model, is_text_generation_model)
 from vllm.tasks import GenerationTask, PoolingTask, SupportedTask
@@ -102,6 +103,7 @@ from vllm_gaudi.v1._vendored.sample.rejection_sampler import PLACEHOLDER_TOKEN_I
 from vllm_gaudi.v1._vendored.spec_decode.eagle import EagleProposer
 from vllm_gaudi.v1._vendored.spec_decode.metadata import SpecDecodeMetadata
 from vllm_gaudi.v1._vendored.spec_decode.ngram_proposer import NgramProposer
+from vllm_gaudi.v1.spec_decode.methods import uses_eagle_proposer
 from vllm_gaudi.v1._vendored.sample.sampler import Sampler
 from vllm_gaudi.v1._vendored.sample.logits_processor import LogitsProcessors, build_logitsprocs
 from torch.nn.utils.rnn import pad_sequence
@@ -1177,6 +1179,13 @@ class HpuKVConnectorModelRunnerMixin:
             return get_kv_transfer_group().get_finished(scheduler_output.finished_req_ids)
         return None, None
 
+    @staticmethod
+    def get_kv_load_errors() -> set[int]:
+        """Blocks the connector failed to load; the scheduler applies kv_load_failure_policy to their requests."""
+        if has_kv_transfer_group():
+            return get_kv_transfer_group().get_block_ids_with_load_errors()
+        return set()
+
 
 class HpuModelAdapter(torch.nn.Module, HpuKVConnectorModelRunnerMixin):
 
@@ -1314,6 +1323,9 @@ class HpuModelAdapter(torch.nn.Module, HpuKVConnectorModelRunnerMixin):
 
     def compute_logits(self, *args, **kwargs):
         return self.model.compute_logits(*args, **kwargs)
+
+    def make_empty_intermediate_tensors(self, *args, **kwargs):
+        return self.model.make_empty_intermediate_tensors(*args, **kwargs)
 
     # def sample(self, *args, **kwargs):
     #    return self.sampler(*args, **kwargs)
@@ -1513,6 +1525,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self.supports_mm_inputs = False
 
         self.sampler = Sampler()
+        # Kept uncompiled when the sampler is compiled, for the calls with logprob_token_ids (see _run_sampling).
+        self.eager_sampler = self.sampler
 
         # NOTE(kzawora) update_env is a hack to work around VLLMKVCache in
         # hpu-extension which selects fetch_from_cache implementation based
@@ -1656,17 +1670,16 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 if not os.environ.get("VLLM_USE_NAIVE_MAMBA_CACHE_SHARING"):
                     os.environ["VLLM_USE_NAIVE_MAMBA_CACHE_SHARING"] = "0"
                 if not os.environ.get("VLLM_COMPACT_GDN"):
-                    # Auto-disable compact GDN for incompatible modes:
-                    # prefix caching and PD disaggregated serving.
-                    incompatible = (self.vllm_config.kv_transfer_config is not None
-                                    or self.vllm_config.cache_config.enable_prefix_caching)
+                    # Auto-disable compact GDN for PD disaggregated serving.
+                    # Prefix caching is supported: the compact state rows
+                    # mirror the shared block table (see
+                    # prepare_mamba_state_idxs and the compact allocation
+                    # below in initialize_kv_cache).
+                    incompatible = self.vllm_config.kv_transfer_config is not None
                     os.environ["VLLM_COMPACT_GDN"] = "0" if incompatible else "1"
                     if incompatible:
                         logger.warning_once("Compact GDN auto-disabled: incompatible with "
-                                            "prefix caching / PD disaggregated serving")
-                if os.environ.get("VLLM_COMPACT_GDN", "0") in ("1", "true") \
-                        and self.vllm_config.cache_config.enable_prefix_caching:
-                    logger.warning_once("Compact GDN mode does not support prefix caching.")
+                                            "PD disaggregated serving")
                 logger.info(
                     "GDN layers detected (%d): "
                     "VLLM_USE_HYBRID_CACHE=%s, "
@@ -1697,11 +1710,24 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # Compact GDN/linear_attention state slot allocator.
         # GDN recurrent states are fixed-size per request (independent of
         # sequence length), so we can allocate fewer slots than num_blocks.
-        # IMPORTANT: all GDN groups share the same underlying state tensor,
-        # so each request needs num_gdn_groups distinct slot indices.
-        # For request with base_slot `s` in group `g`, the actual tensor
-        # index is `s * num_gdn_groups + g + 1` (1-based, slot 0 unused).
-        # Tensor size: max_num_reqs * num_gdn_groups + 2.
+        # GDN layers cannot as_strided-split one raw state buffer
+        # (aot_autograd rejects in-place mutation of mixed-dtype views), so
+        # each GDN layer gets a contiguous state tensor. Tensors are keyed
+        # by (spec, layer_pos, num_slots) in initialize_kv_cache, so layers
+        # at the same position with equal specs share one tensor across GDN
+        # groups. Cross-group writes to that shared tensor never alias:
+        # under prefix caching each row mirrors a block id, and the single
+        # BlockPool issues block ids unique across KV cache groups; without
+        # prefix caching the base-slot formula below gives each group a
+        # disjoint row range inside the shared tensor.
+        # Without prefix caching, request `req` with base_slot `s` in group
+        # `g` uses tensor index `s * num_gdn_groups + g + 1` (1-based, slot 0
+        # unused); tensor size max_num_reqs * num_gdn_groups + 2 (last row is
+        # the dead pad that torch.remainder(-1, total) must land on).
+        # With prefix caching the slot bookkeeping is bypassed entirely and
+        # the rows mirror the shared block table directly (row b == block b),
+        # so the tensor holds num_blocks + 1 rows exactly like the
+        # non-compact layout (prepare_mamba_state_idxs).
         self._compact_gdn_enabled = os.environ.get("VLLM_COMPACT_GDN", "1").strip().lower() in ("1", "true")
         self._compact_gdn_group_ids: set[int] = set()
         self._compact_gdn_group_offset: dict[int, int] = {}  # {group_idx: g_offset}
@@ -1724,7 +1750,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if self.speculative_config:
             if self.speculative_config.method == "ngram":
                 self.drafter = NgramProposer(self.vllm_config)
-            elif self.speculative_config.use_eagle():
+            elif uses_eagle_proposer(self.speculative_config):
                 from vllm_gaudi.v1.spec_decode.hpu_eagle import HpuEagleProposer
                 self.drafter = HpuEagleProposer(self.vllm_config, self.device, self)  # type: ignore
                 if self.speculative_config.method == "eagle3":
@@ -1794,9 +1820,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             is_spec_decode=bool(self.vllm_config.speculative_config),
             logitsprocs=build_logitsprocs(self.vllm_config, self.device, self.pin_memory, self.is_pooling_model,
                                           self.vllm_config.model_config.logits_processors),
+            **self._thinking_budget_args(),
         )
 
         self.use_async_scheduling = self.scheduler_config.async_scheduling
+        # Pipeline parallelism: per-token shape and dtype of each received intermediate tensor, set on first use.
+        self._pp_token_specs: dict[str, tuple[torch.Size, torch.dtype]] | None = None
         self.use_structured_output: bool = False  # Default to false. Set to true when needed during a run
         # Cache token ids on device to avoid h2d copies
         self.input_ids_hpu = torch.zeros(
@@ -1808,7 +1837,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # host builds the next step before this step's drafts are verified, so
         # it assumes they are all accepted and the device corrects.
         self.use_async_spec_decode = self.use_async_scheduling and self.speculative_config is not None
-        assert not self.use_async_spec_decode or (self.speculative_config.use_eagle()
+        assert not self.use_async_spec_decode or (uses_eagle_proposer(self.speculative_config)
                                                   and self.speculative_config.num_speculative_tokens == 1), \
             "Async scheduling supports speculative decoding only with one draft token of an EAGLE-style drafter."
         assert not (self.use_async_spec_decode and self.use_contiguous_pa), \
@@ -1914,7 +1943,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         num_indices = len(req_indices)
         all_state_indices_cpu = []
         for group_idx in range(len(self.input_batch.block_table.block_tables)):
-            if group_idx in self._compact_gdn_group_ids:
+            if group_idx in self._compact_gdn_group_ids and not self.use_prefix_caching:
                 g_offset = self._compact_gdn_group_offset[group_idx]
                 state_indices_cpu = torch.zeros(num_indices, dtype=torch.int32)
                 for i, req_idx in enumerate(req_indices):
@@ -1926,6 +1955,17 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             else:
                 block_table_cpu_tensor = self.input_batch.block_table[group_idx].get_cpu_tensor()
                 state_indices_cpu = block_table_cpu_tensor[req_indices, block_table_offsets].clone()
+                # Compact GDN with prefix caching reuses this mapping
+                # directly: state rows are block-identical to the
+                # non-compact layout (row b == block b), so no cross-group
+                # offset arithmetic is needed. This is collision-free even
+                # when layers at the same position in different GDN groups
+                # share one state tensor (see the allocation in
+                # initialize_kv_cache), because the single BlockPool issues
+                # block ids unique across KV cache groups. Row 0 is the
+                # engine null block (the kernels' state_indices == 0 zero
+                # guard); row num_blocks is the dead pad that remainder(-1,
+                # num_blocks + 1) lands on for -1 pad lanes.
 
             if num_indices < target_bs:
                 pad_val = -1 if group_idx in self._compact_gdn_group_ids else self._MAMBA_PAD_BLOCK_ID
@@ -1970,7 +2010,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
     def _mamba_spec_window_cols(self, req_indices, context_lens, num_scheduled_tokens) -> tuple[list[int], list[int]]:
         """First block table columns of the Mamba2 state slots of a decode step with drafts and prefix caching.
 
-        In the "align" cache mode a mamba block table is indexed by position:
+        With prefix caching a mamba block table is indexed by position:
         column j holds the state after (j + 1) * mamba_block_size tokens. As
         upstream, a step's 1 + K slots start at the column of its last query
         token (curr), and it resumes from the previous step's slots (prev).
@@ -2644,7 +2684,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # multiprocessing each worker gets a different PYTHONHASHSEED,
         # so set iteration order differs across TP ranks.  We must sort
         # to keep _gdn_slot_free_list identical on every rank.
-        if self._compact_gdn_group_ids:
+        # Slot bookkeeping exists only in the non-prefix-caching mode; with
+        # prefix caching the rows mirror the block table (no slots to free).
+        if self._compact_gdn_group_ids and not self.use_prefix_caching:
             for req_id in sorted(scheduler_output.finished_req_ids):
                 base_slot = self._gdn_req_to_base_slot.pop(req_id, None)
                 if base_slot is not None:
@@ -2709,6 +2751,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             req_state = self.requests[req_id]
             num_computed_tokens = req_data.num_computed_tokens[i]
             new_block_ids = req_data.new_block_ids[i]
+            # Every step moves a request past where its last step started, a draft rejection included, so not
+            # getting there means a KV-load failure rolled it back. The scheduler discarded the output of the steps
+            # since, so the sampled ids kept for a skipped step are not its outputs.
+            if num_computed_tokens <= req_state.num_computed_tokens:
+                self._pending_placeholder_repair.pop(req_id, None)
             req_state.num_computed_tokens = num_computed_tokens
 
             if not is_last_rank:
@@ -2744,7 +2791,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     self.input_batch.num_tokens[req_index] = num_tokens
             # The failure also rolled num_computed_tokens back. As add_request does for a resumed request, count the
             # known outputs as prompt, so that only the chunk reaching the end samples a token. Sync only: under async
-            # scheduling the scheduler keeps the discarded token as a placeholder.
+            # scheduling sampled ids are not in token_ids_cpu, and the rollback drops every output since the failed
+            # step, which was the request's first, so the row already counts what is left as prompt.
             if (req_index is not None and not self.use_async_scheduling
                     and num_computed_tokens < req_state.num_tokens - 1
                     and self.input_batch.num_prompt_tokens[req_index] < req_state.num_tokens):
@@ -2806,7 +2854,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             self.input_batch.add_request(req_state, req_index)
 
         # Allocate GDN compact base-slots for newly added requests.
-        if self._compact_gdn_group_ids:
+        # Non-prefix-caching mode only: with prefix caching the state rows
+        # mirror the block table, so there is nothing to allocate per request.
+        if self._compact_gdn_group_ids and not self.use_prefix_caching:
             for req_id in req_ids_to_add:
                 if req_id not in self._gdn_req_to_base_slot:
                     base_slot = self._gdn_slot_free_list.pop()
@@ -3210,7 +3260,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
     ) -> tuple[torch.Tensor | None, dict[str, Any] | None]:
         inputs_embeds = None
         model_mm_kwargs = None
-        if self.supports_mm_inputs:
+        # Later pipeline stages start from the previous stage's hidden states, not from embeddings.
+        if self.supports_mm_inputs and self.is_first_pp_rank:
             # Run the multimodal encoder if any.
             with self.profiler.record_event('internal', 'prepare_input_encoders'):
                 self._execute_mm_encoder(scheduler_output, req_ids)
@@ -3245,6 +3296,14 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             model_mm_kwargs = self._extract_mm_kwargs(scheduler_output)
 
         return inputs_embeds, model_mm_kwargs
+
+    @property
+    def is_first_pp_rank(self) -> bool:
+        return get_pp_group().is_first_rank
+
+    @property
+    def is_last_pp_rank(self) -> bool:
+        return get_pp_group().is_last_rank
 
     def get_model(self) -> torch.nn.Module:
         if isinstance(self.model, HpuModelAdapter):
@@ -3428,14 +3487,24 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                           batch_changed: bool,
                           request_ids: Union[None, list[str]] = None,
                           pad_to: Optional[int] = None,
-                          logits_reqs=None) -> SamplingMetadata:
+                          logits_reqs=None,
+                          spec_decode: bool = False) -> SamplingMetadata:
         # Create the sampling metadata.
         req_id_output_token_ids_lst = \
             self._generate_req_id_output_token_ids_lst(request_ids, \
                                                        pad_to, logits_reqs)
         sampling_metadata = self.input_batch.make_selective_sampling_metadata(req_id_output_token_ids_lst,
-                                                                              skip_copy=not batch_changed)
+                                                                              skip_copy=not batch_changed,
+                                                                              spec_decode=spec_decode)
         return sampling_metadata
+
+    def _thinking_budget_args(self) -> dict[str, Any]:
+        """InputBatch arguments for thinking_token_budget, the same for every input batch the runner builds."""
+        spec = self.vllm_config.speculative_config
+        return {
+            "reasoning_config": self.vllm_config.reasoning_config,
+            "num_spec_tokens": spec.num_speculative_tokens if spec is not None else 0,
+        }
 
     def get_habana_paged_attn_buffers(self,
                                       block_tables,
@@ -4860,6 +4929,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             use_graphs = False
         if self.model_has_chunked_attention:
             additional_kwargs.update({"model_has_chunked_attention": True})
+        if not self.is_first_pp_rank:
+            additional_kwargs["intermediate_tensors"] = self._pp_recv_intermediate_tensors(token_ids, warmup_mode)
         trimmed_attn_metadata = trim_attn_metadata(attn_metadata)
         if self.is_driver_worker:
             model_event_name = ("model_forward_"
@@ -4878,6 +4949,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                                model_mm_kwargs=model_mm_kwargs,
                                                lora_mask=lora_mask,
                                                **additional_kwargs)
+        if not self.is_last_pp_rank:
+            # The next PP rank continues this forward pass and computes the logits.
+            assert isinstance(hidden_states, IntermediateTensors)
+            if not warmup_mode:
+                # Received by the next rank before its forward pass of the same batch (_pp_recv_intermediate_tensors).
+                get_pp_group().send_tensor_dict(hidden_states.tensors, all_gather_group=get_tp_group())
+            return None, None, None, None
         # NOTE(kzawora): returning hidden_states is required in prompt logprobs
         # scenarios, as they will do logit processing on their own
         if self.use_aux_hidden_state_outputs:
@@ -4897,6 +4975,35 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             logits = self.model.compute_logits(hidden_states)
         return non_flattened_hidden_states, aux_hidden_states, \
             hidden_states, logits
+
+    def _pp_recv_intermediate_tensors(self, token_ids: torch.Tensor, warmup_mode: bool) -> IntermediateTensors:
+        """The previous PP rank's output for this forward pass.
+
+        All ranks build the same batches from the same scheduler output and run their forward passes in the same
+        order, so each forward pass receives what the previous rank sent for it. Warmup and dummy runs do not
+        communicate (each rank runs them on its own, as upstream dummy runs do): they get zeros.
+
+        Both get the token layout the model gives its input ids ([batch, seq] or flattened), whatever layout the
+        previous stage's last layer left them in (HPU DeepSeek-V2 MoE layers flatten hidden_states), so that the
+        shapes at runtime are the warmed-up ones.
+        """
+        if self._pp_token_specs is None:
+            template = self.model.make_empty_intermediate_tensors(batch_size=1,
+                                                                  dtype=self.model_config.dtype,
+                                                                  device=self.device)
+            self._pp_token_specs = {k: (v.shape[1:], v.dtype) for k, v in template.tensors.items()}
+        tokens = (token_ids.numel(), ) if get_config().flatten_input else tuple(token_ids.shape)
+        if warmup_mode:
+            tensors = {
+                k: torch.zeros(*tokens, *shape, dtype=dtype, device=self.device)
+                for k, (shape, dtype) in self._pp_token_specs.items()
+            }
+        else:
+            received = get_pp_group().recv_tensor_dict(all_gather_group=get_tp_group())
+            assert received is not None and received.keys() <= self._pp_token_specs.keys(), \
+                f"unexpected intermediate tensors {sorted(received or ())}, expected {sorted(self._pp_token_specs)}"
+            tensors = {k: v.reshape(*tokens, *self._pp_token_specs[k][0]) for k, v in received.items()}
+        return IntermediateTensors(tensors)
 
     def _get_prompt_logprobs_dict(
         self,
@@ -5034,7 +5141,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         Read from the device: with async scheduling the scheduler output only
         has placeholders for them. The copy syncs the host, so this is for
-        batches with penalties or bad words only.
+        batches with penalties, bad words or a thinking budget only.
         """
         num_draft_tokens = spec_decode_metadata.num_draft_tokens
         drafts = spec_decode_metadata.draft_token_ids.view(len(num_draft_tokens), -1).tolist()
@@ -5084,9 +5191,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if not active_segments:
             return None
 
-        # Determine the number of logprob columns from the first
-        # active segment
-        num_cols = active_segments[0][1].logprob_token_ids.shape[1]
+        # Segments differ in width when logprob_token_ids rows are in some of them only. Each request reads its own
+        # first columns, so narrower rows are padded like the sampler pads: token id 0, logprob -inf.
+        num_cols = max(lp.logprob_token_ids.shape[1] for _, lp in active_segments)
 
         # Pre-allocate output arrays
         combined_token_ids = np.zeros((num_output_rows, num_cols), dtype=np.int64)
@@ -5096,10 +5203,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # Transfer each segment to CPU and scatter into output arrays
         for req_ids, lp_tensors in active_segments:
             lp_lists = lp_tensors.tolists()
+            width = lp_lists.logprob_token_ids.shape[1]
             for i, req_id in enumerate(req_ids):
                 idx = self.input_batch.req_id_to_index[req_id]
-                combined_token_ids[idx] = lp_lists.logprob_token_ids[i]
-                combined_logprobs[idx] = lp_lists.logprobs[i]
+                combined_token_ids[idx, :width] = lp_lists.logprob_token_ids[i]
+                combined_logprobs[idx, :width] = lp_lists.logprobs[i]
+                combined_logprobs[idx, width:] = float("-inf")
                 combined_ranks[idx] = lp_lists.sampled_token_ranks[i]
 
         return LogprobsLists(combined_token_ids, combined_logprobs, combined_ranks)
@@ -5258,7 +5367,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # Async scheduling: repair -1 placeholders before penalties read them.
         self.input_batch.update_async_output_token_ids(self._async_spec_prev_num_slots())
         sampling_metadata = self._prepare_sampling(batch_changed, request_ids, pad_to, logits_requests)
-        sampler_output = self.sampler(logits=logits_device, sampling_metadata=sampling_metadata)
+        # The compiled sampler would recompile for every new number of logprob_token_ids rows in a call.
+        sampler = self.eager_sampler if sampling_metadata.logprob_token_ids else self.sampler
+        sampler_output = sampler(logits=logits_device, sampling_metadata=sampling_metadata)
         htorch.core.mark_step()
         return sampler_output, sampling_metadata
 
@@ -5506,7 +5617,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
     @torch.inference_mode()
     def sample_tokens(self, grammar_output: "GrammarOutput | None") -> ModelRunnerOutput | AsyncModelRunnerOutput:
         if self.scheduler_output is None:
-            # Nothing to do (PP non-final rank case), output isn't used.
+            # execute_model returned early (no scheduled tokens, or a pooling model): nothing to sample.
             return None  # noqa
         scheduler_output = self.scheduler_output
         warmup_mode = self.warmup_mode
@@ -5626,6 +5737,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 with set_forward_context(None, self.vllm_config):
                     self.maybe_setup_kv_connector(scheduler_output)
         finished_sending, finished_recving = set[str](), set[str]()
+        invalid_block_ids: set[int] = set()
 
         # NOTE(Chendi): used by spec decode draft model, since we are doing
         # prefill one by one, so save hidden states as list
@@ -5677,6 +5789,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         model_mm_kwargs=model_mm_kwargs,
                         warmup_mode=warmup_mode)
                 htorch.core.mark_step()
+                if not self.is_last_pp_rank:
+                    # The forward pass went on to the next PP rank, which samples.
+                    if self.is_driver_worker and self.profiler.enabled:
+                        self.profiler.end()
+                    continue
                 non_flattened_hidden_states_prefills.append(non_flattened_hidden_states)
                 # Collect prefill hidden states for prompt logprobs.
                 # req_id is a list of request IDs in this prefill batch.
@@ -5777,7 +5894,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 warmup_mode=warmup_mode)
             htorch.core.mark_step()
 
-            if self.use_structured_output and decode_data.spec_decode_metadata is None:
+            if not self.is_last_pp_rank:
+                pass  # The forward pass went on to the next PP rank, which samples.
+            elif self.use_structured_output and decode_data.spec_decode_metadata is None:
                 logits_decode.append(logits_device[:num_decodes])
                 decode_sampled_requests.extend(self.input_batch.req_ids[:num_decodes])
                 structured_decode_req_ids = list(self.input_batch.req_ids[:num_decodes])
@@ -5797,11 +5916,15 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         # token row.
                         htorch.core.mark_step()
                         self.input_batch.update_async_output_token_ids(self._async_spec_prev_num_slots())
-                        sampling_metadata = self._prepare_sampling(batch_changed, pd_info.decode_req_ids,
-                                                                   len(spec_decode_metadata.bonus_logits_indices))
-                        if not sampling_metadata.no_penalties or sampling_metadata.bad_words_token_ids:
+                        sampling_metadata = self._prepare_sampling(batch_changed,
+                                                                   pd_info.decode_req_ids,
+                                                                   len(spec_decode_metadata.bonus_logits_indices),
+                                                                   spec_decode=True)
+                        if (not sampling_metadata.no_penalties or sampling_metadata.bad_words_token_ids
+                                or sampling_metadata.thinking_budget_state_holder is not None):
                             # Penalties and bad words count the drafts before a
-                            # row, and all of them before the bonus token.
+                            # row, and all of them before the bonus token; the
+                            # thinking budget counts them to place the end marker.
                             sampling_metadata = replace(sampling_metadata,
                                                         spec_token_ids=self._spec_token_ids(spec_decode_metadata))
                         if grammar_output is not None:
@@ -5874,6 +5997,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                                                        None,
                                                                        warmup_mode=warmup_mode)
             htorch.core.mark_step()
+
+        if not self.is_last_pp_rank:
+            return self._non_last_pp_rank_output(scheduler_output, warmup_mode)
 
         if self.use_structured_output and (logits_decode or logits_prompt):
             # Scheduler places cached before prompt: the decode rows (without
@@ -6066,6 +6192,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if not warmup_mode:
             self.maybe_wait_for_kv_save()
             finished_sending, finished_recving = self.get_finished_kv_transfers(scheduler_output)  # type: ignore
+            invalid_block_ids = self.get_kv_load_errors()
 
         if self.use_async_scheduling:
             assert_output_rows(all_req_ids, len(postprocessed_sampled_token_ids), req_ids_output_copy)
@@ -6078,6 +6205,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 kv_connector_output=KVConnectorOutput(
                     finished_sending=finished_sending,
                     finished_recving=finished_recving,
+                    invalid_block_ids=invalid_block_ids,
                 ))
             async_output = AsyncHPUModelRunnerOutput(
                 model_runner_output=model_runner_output,
@@ -6110,11 +6238,32 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             kv_connector_output=KVConnectorOutput(
                 finished_sending=finished_sending,
                 finished_recving=finished_recving,
+                invalid_block_ids=invalid_block_ids,
             ))
         if has_kv_transfer_group():
             get_kv_transfer_group().clear_connector_metadata()
 
         return model_runner_output
+
+    def _non_last_pp_rank_output(self, scheduler_output: "SchedulerOutput", warmup_mode: bool) -> ModelRunnerOutput:
+        """The step output of a PP rank that is not the last: only its KV connector state.
+
+        The last rank samples. The scheduler sends the sampled token ids back to this rank in the next step's
+        scheduled_cached_reqs.new_token_ids, which _update_states reads.
+        """
+        finished_sending, finished_recving = set[str](), set[str]()
+        invalid_block_ids: set[int] = set()
+        if not warmup_mode:
+            self.maybe_wait_for_kv_save()
+            finished_sending, finished_recving = self.get_finished_kv_transfers(scheduler_output)  # type: ignore
+            # This stage loads the KV cache of its own layers, so its load errors count too.
+            invalid_block_ids = self.get_kv_load_errors()
+        if has_kv_transfer_group():
+            get_kv_transfer_group().clear_connector_metadata()
+        return ModelRunnerOutput.with_kv_conn_output_only(
+            KVConnectorOutput(finished_sending=finished_sending,
+                              finished_recving=finished_recving,
+                              invalid_block_ids=invalid_block_ids))
 
     def _uses_mamba2_spec_decode(self) -> bool:
         """Whether decode steps verify draft tokens through Mamba2 layers."""
@@ -6834,7 +6983,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                            block_id=0):
         # Spec decode: blocks should include look ahead tokens (eagle)
         total_tokens_for_blocks = total_tokens
-        if self.speculative_config and self.speculative_config.use_eagle():
+        if self.speculative_config and uses_eagle_proposer(self.speculative_config):
             # Consider the block space for draft tokens to propose
             total_tokens_for_blocks += self.speculative_config.num_speculative_tokens
             # Check the limit of the max model length
@@ -6951,7 +7100,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         # Leave space for the output token and draft tokens to propose
         num_lookahead_tokens = 1
-        if self.speculative_config and self.speculative_config.use_eagle():
+        if self.speculative_config and uses_eagle_proposer(self.speculative_config):
             # Consider the token space for draft tokens to propose
             # The draft tokens for eagle consumes block table space
             num_lookahead_tokens += self.speculative_config.num_speculative_tokens
@@ -7020,7 +7169,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         prompt_total_tokens = [capped_ctx * self.block_size + prompt_query_len]
             for _ in range(prompt_bs):
                 for tokens, context_len in zip(prompt_total_tokens, prompt_num_context_blocks):
-                    if self.speculative_config and self.speculative_config.use_eagle():
+                    if self.speculative_config and uses_eagle_proposer(self.speculative_config):
                         # Leave the block space for draft tokens to propose
                         # The draft tokens for eagle consumes block table space
                         num_speculative_tokens = self.speculative_config.num_speculative_tokens
@@ -7145,8 +7294,17 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             finished_req_ids=set(req.req_id for req in requests),
             free_encoder_mm_hashes=[],
         )
-        self.execute_model(sched_output, warmup_mode=True)
-        self.sample_tokens(None)
+        try:
+            self.execute_model(sched_output, warmup_mode=True)
+            self.sample_tokens(None)
+        except Exception:
+            # The engine keeps serving after a failed /health_generate probe (HPUWorker.probe_forward), so do not
+            # leave the dummy requests (and their mamba slots) in the runner. Best effort: re-raise the step's error.
+            try:
+                self.execute_model(cleanup, warmup_mode=True)
+            except Exception:
+                logger.warning("Cleanup after a failed dummy step failed", exc_info=True)
+            raise
         self.execute_model(cleanup, warmup_mode=True)
 
     def _generate_profiling(self, prompt_cfg, decode_cfg):
@@ -7272,21 +7430,20 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 # resize (smart_resize / navit_resize / ...) pick the exact
                 # same grid as real traffic, guaranteeing a warmup cache hit.
                 processor_inputs = self._build_raw_image_processor_inputs(processor, modality, count, width, height)
-            elif self.is_kimi_k3:
-                # Kimi-K3 dummy builders have no get_dummy_processor_inputs
+            else:
+                # vllm#57967 moved get_dummy_processor_inputs from the dummy builder onto the processor.
                 processor_inputs = processor.get_dummy_inputs(
                     seq_len=self.model_config_copy.max_model_len,
                     mm_counts={modality: count},
                     mm_options=mm_options,
                 )
-            else:
-                processor_inputs = processor.dummy_inputs.get_dummy_processor_inputs(
-                    seq_len=self.model_config_copy.max_model_len,
-                    mm_counts={modality: count},
-                    mm_options=mm_options,
-                )
             from vllm.multimodal.processing import TimingContext
-            dummy_mm_inputs = processor.apply(processor_inputs, timing_ctx=TimingContext(enabled=False))
+            from vllm.multimodal.processing.context import profiling_media
+
+            # Dummy media, not a request: keep it out of the per-prompt media byte limits (vllm#69098), as
+            # upstream's own get_dummy_mm_inputs does.
+            with profiling_media():
+                dummy_mm_inputs = processor.apply(processor_inputs, timing_ctx=TimingContext(enabled=False))
         else:
             # Fallback to default options. vllm#57674 moved get_dummy_mm_inputs
             # from MultiModalRegistry onto the processor.
@@ -7365,6 +7522,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         else:
             mm_options = self._resolve_mm_limit_options(self.model_config.get_multimodal_config(), modality)
             count = mm_options.count if mm_options and hasattr(mm_options, 'count') else 1
+            if count is None:
+                count = 999  # vllm#69098: an entry without a count (was 999), as get_limit_per_prompt reads it
             if count_override is not None:
                 count = count_override
             batch = count
@@ -7440,7 +7599,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         is_image_warmup = (mm_config is not None and mm_config.limit_per_prompt.get("image") is not None
                            and "image" in self.mm_budget.mm_limits and self.mm_budget.mm_limits['image'] != 0)
-        is_video_warmup = (mm_config is not None and mm_config.limit_per_prompt.get("video") is not None
+        # Video warmup needs an explicit video count. Without one the limit is now the model's default (vllm#69098),
+        # not 999, so check the count itself to keep skipping as before.
+        is_video_warmup = (mm_config is not None
+                           and getattr(mm_config.limit_per_prompt.get("video"), 'count', None) is not None
                            and "video" in self.mm_budget.mm_limits and self.mm_budget.mm_limits['video'] != 999)
         # Get width/height from config if available for warmup_lists
         warmup_lists = []
@@ -7500,6 +7662,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             explicit_set = set(explicit_resolutions)
             mm_options = self._resolve_mm_limit_options(mm_config, modality)
             user_max_count = mm_options.count if mm_options and hasattr(mm_options, 'count') else 1
+            if user_max_count is None:
+                user_max_count = 999  # vllm#69098: an entry without a count (was 999), as get_limit_per_prompt reads it
 
             # Count graphs as we go (one per item count per resolution) and warn
             # once when the running total crosses the threshold. Wide count
@@ -7689,6 +7853,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 block_sizes=[self.block_size],
                 kernel_block_sizes=[self.block_size],
                 logitsprocs=self._build_logitsprocs(self.bucketing_manager.decode_buckets[-1][0]),
+                **self._thinking_budget_args(),
             )
 
         if not self.is_pooling_model:
@@ -7757,7 +7922,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         ("HabanaWorker.determine_num_available_blocks needs "
                          "to be called before warming up the model.")
 
-                    self.warmup_sampler()
+                    if self.is_last_pp_rank:
+                        # Only the last PP rank holds the LM head and samples.
+                        self.warmup_sampler()
                     self.defragmenter.warmup()
                     prompt_buckets = self.bucketing_manager.prompt_buckets
 
@@ -8189,15 +8356,36 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                             kv_cache_spec.mamba_type in _GDN_MAMBA_TYPES and \
                             self._compact_gdn_enabled:
                         # GDN/linear_attention: compact allocation.
-                        # All GDN groups share the same state tensor, so each
-                        # request needs _num_gdn_groups distinct indices.
-                        # Total slots: max_num_reqs * num_gdn_groups + 2
-                        # (slot 0 unused, last slot for -1 padding).
+                        # GDN layers cannot as_strided-split one raw state
+                        # buffer (aot_autograd rejects in-place mutation of
+                        # mixed-dtype views), so each layer gets a
+                        # contiguous state tensor. The (spec, layer_pos,
+                        # num_slots) keying means layers at the same
+                        # position with equal specs share one tensor across
+                        # GDN groups; the row mapping stays collision-free
+                        # because block ids are unique across KV cache
+                        # groups (single BlockPool) under prefix caching,
+                        # and the base-slot formula gives each group a
+                        # disjoint row range inside the shared tensor
+                        # otherwise.
+                        # Without prefix caching each request owns private
+                        # per-group slots (max_num_reqs * num_gdn_groups + 2,
+                        # slot 0 unused, last slot for -1 padding).
+                        # With prefix caching the rows mirror the shared
+                        # block table directly (row b == block b), so
+                        # num_blocks + 1 rows suffice — identical to the
+                        # non-compact layout (row 0 is the null block's
+                        # kernel zero guard, the final row is the dead -1
+                        # pad reached by remainder(-1, total)).
                         self._compact_gdn_group_ids.add(group_idx)
-                        gdn_max_reqs = self._gdn_max_reqs
-                        compact_total = gdn_max_reqs * self._num_gdn_groups + 2
-                        logger.debug("GDN compact tensor: %d slots (max_reqs=%d * groups=%d + 2) vs baseline %d",
-                                     compact_total, gdn_max_reqs, self._num_gdn_groups, num_blocks + 1)
+                        if self.use_prefix_caching:
+                            compact_total = num_blocks + 1
+                        else:
+                            compact_total = self._gdn_max_reqs * self._num_gdn_groups + 2
+                        logger.debug(
+                            "GDN compact tensor: %d rows (groups=%d, prefix_caching=%s, max_reqs=%d) "
+                            "vs non-compact per-layer %d rows", compact_total, self._num_gdn_groups,
+                            self.use_prefix_caching, self._gdn_max_reqs, num_blocks + 1)
                         kv_caches[layer_name] = _mamba_state_tensors(kv_cache_spec, layer_pos, compact_total)
                     elif isinstance(kv_cache_spec, MambaSpec) and \
                             kv_cache_spec.mamba_type in _GDN_MAMBA_TYPES:
@@ -8264,10 +8452,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     elif isinstance(kv_cache_spec, MambaSpec) and \
                             kv_cache_spec.mamba_type in _GDN_MAMBA_TYPES and \
                             self._compact_gdn_enabled:
-                        # GDN/linear_attention: compact allocation.
+                        # GDN/linear_attention: compact allocation (see the
+                        # hybrid loop above for the row layout).
                         self._compact_gdn_group_ids.add(group_idx)
-                        gdn_max_reqs = self._gdn_max_reqs
-                        compact_total = gdn_max_reqs * self._num_gdn_groups + 2
+                        if self.use_prefix_caching:
+                            compact_total = num_blocks + 1
+                        else:
+                            compact_total = self._gdn_max_reqs * self._num_gdn_groups + 2
                         kv_caches[layer_name] = _mamba_state_tensors(kv_cache_spec, layer_pos, compact_total)
                     elif isinstance(kv_cache_spec, MambaSpec) and \
                             kv_cache_spec.mamba_type in _GDN_MAMBA_TYPES:
@@ -8379,11 +8570,24 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if self._compact_gdn_group_ids:
             self._compact_gdn_group_offset = {gid: i for i, gid in enumerate(sorted(self._compact_gdn_group_ids))}
             gdn_max_reqs = self._gdn_max_reqs
-            self._gdn_slot_free_list = list(range(gdn_max_reqs - 1, -1, -1))
+            if self.use_prefix_caching:
+                # Block-mirror layout: state rows derive from the shared
+                # block table on every step (row b == block b), so
+                # per-request slot bookkeeping is bypassed (_update_states
+                # skips it in this mode) and only the group offsets are
+                # needed. Each tensor holds num_blocks + 1 rows (see the
+                # allocation above); layers at the same position with equal
+                # specs share one tensor across GDN groups, and the shared
+                # BlockPool issues block ids unique across KV cache groups,
+                # so the row mapping is collision-free.
+                self._gdn_slot_free_list = []
+                compact_total = num_blocks + 1
+            else:
+                self._gdn_slot_free_list = list(range(gdn_max_reqs - 1, -1, -1))
+                compact_total = gdn_max_reqs * self._num_gdn_groups + 2
             self._gdn_req_to_base_slot.clear()
-            compact_total = gdn_max_reqs * self._num_gdn_groups + 2
-            logger.info("GDN compact: %d groups, %d base_slots, tensor_dim0=%d vs baseline=%d, free_list_len=%d",
-                        len(self._compact_gdn_group_ids), gdn_max_reqs, compact_total, num_blocks + 1,
+            logger.info("GDN compact: %d groups, prefix_caching=%s, rows_per_group_tensor=%d, free_list_len=%d",
+                        len(self._compact_gdn_group_ids), self.use_prefix_caching, compact_total,
                         len(self._gdn_slot_free_list))
 
         if has_kv_transfer_group():
@@ -8465,6 +8669,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 logitsprocs=self.input_batch.logitsprocs,
                 is_pooling_model=self.is_pooling_model,
                 max_num_blocks_per_req=max_num_blocks_per_req,
+                **self._thinking_budget_args(),
             )
 
     def get_kv_caches_4D(self, kv_caches) -> dict[str, torch.Tensor]:
@@ -8607,7 +8812,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if self.speculative_config.method == "ngram":
             assert isinstance(self.drafter, NgramProposer)
             draft_token_ids = self.propose_ngram_draft_token_ids(sampled_token_ids)
-        elif self.speculative_config.use_eagle():
+        elif uses_eagle_proposer(self.speculative_config):
             assert isinstance(self.drafter, EagleProposer)
 
             draft_token_ids = None
