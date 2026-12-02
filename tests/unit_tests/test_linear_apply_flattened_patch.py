@@ -5,7 +5,8 @@ import pytest
 import torch
 
 from vllm.model_executor.layers import linear
-from vllm.model_executor.layers.linear import ColumnParallelLinear, ReplicatedLinear, RowParallelLinear
+from vllm.model_executor.layers.linear import (ColumnParallelLinear, MergedColumnParallelLinear, QKVParallelLinear,
+                                               ReplicatedLinear, RowParallelLinear)
 from vllm_gaudi.patches import _hpu_apply_unflattened, _patch_linear_apply_flattened
 
 INPUT_SIZE = 256
@@ -31,6 +32,17 @@ def _column_parallel():
                                 gather_output=False,
                                 params_dtype=torch.bfloat16,
                                 return_bias=False)
+
+
+def _merged_column_parallel():
+    return MergedColumnParallelLinear(INPUT_SIZE, [OUTPUT_SIZE, OUTPUT_SIZE],
+                                      bias=False,
+                                      params_dtype=torch.bfloat16,
+                                      return_bias=False)
+
+
+def _qkv_parallel():
+    return QKVParallelLinear(INPUT_SIZE, 32, 8, 2, bias=False, params_dtype=torch.bfloat16, return_bias=False)
 
 
 def _row_parallel():
@@ -72,8 +84,9 @@ def test_patch_is_idempotent():
     assert linear.apply_flattened is _hpu_apply_unflattened
 
 
-@pytest.mark.parametrize("make_layer", [_replicated, _column_parallel, _row_parallel],
-                         ids=["replicated", "column_parallel", "row_parallel"])
+@pytest.mark.parametrize(
+    "make_layer", [_replicated, _column_parallel, _merged_column_parallel, _qkv_parallel, _row_parallel],
+    ids=["replicated", "column_parallel", "merged_column_parallel", "qkv_parallel", "row_parallel"])
 @pytest.mark.parametrize("shape", [(4, 1, INPUT_SIZE), (2, 64, INPUT_SIZE)], ids=["decode", "prompt"])
 def test_quant_method_sees_3d_activations(default_vllm_config, dist_init, make_layer, shape):
     """Fails if upstream flattens the activations under another name or in another place."""
@@ -85,4 +98,4 @@ def test_quant_method_sees_3d_activations(default_vllm_config, dist_init, make_l
     with torch.no_grad():
         out = layer(x)
     assert seen == [3]
-    assert out.shape == (*shape[:-1], OUTPUT_SIZE)
+    assert out.shape[:-1] == shape[:-1]
