@@ -26,7 +26,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from vllm_gaudi.platform import HpuPlatform
+from vllm_gaudi.platform import HpuPlatform, retain_envs
 
 _EAGER_ONLY_VARS = (
     "RUNTIME_SCALE_PATCHING",
@@ -843,3 +843,13 @@ def test_paddleocr_vl_is_refused_at_startup():
     """Its top-level class is native, so only the explicit check sees the backend language model."""
     _assert_refused_at_startup("PaddleOCR-VL (its language model runs on the Transformers modeling backend)",
                                lambda c: setattr(c.model_config, "architecture", "PaddleOCRVLForConditionalGeneration"))
+
+
+@pytest.mark.parametrize("name", ["QUANT_CONFIG", "HCCL_SOCKET_IFNAME", "PT_HPU_LAZY_MODE", "VLLM_SKIP_WARMUP"])
+def test_retain_envs_forwards_ray_worker_vars(name):
+    assert retain_envs(name)
+
+
+@pytest.mark.parametrize("name", ["HOME", "QUANT_CONFIG_BACKUP", "PATH"])
+def test_retain_envs_skips_unrelated_vars(name):
+    assert not retain_envs(name)
