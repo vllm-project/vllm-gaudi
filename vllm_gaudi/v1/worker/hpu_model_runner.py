@@ -1594,6 +1594,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self._draft_token_req_ids: Optional[list[str]] = None
         # Async scheduling: the drafts the next step's inputs take (see _record_draft_token_ids).
         self._async_spec_draft_token_ids: Optional[torch.Tensor] = None
+        # Async scheduling: this step's batch rows whose sample is discarded (a prefill chunk that does not finish
+        # its prompt), set by _prepare_inputs.
+        self.invalid_req_indices: list[int] = []
         self.input_ids_cpu = torch.zeros(self.max_num_tokens,
                                          dtype=torch.int32,
                                          device="cpu",
@@ -2829,17 +2832,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 self.input_batch.num_tokens_no_spec[req_index] = end_token_index
                 # NOTE(woosuk): `num_tokens` here may include spec decode tokens
                 self.input_batch.num_tokens[req_index] = end_token_index
-            # Add spec_token_ids to token_ids_cpu.
-            spec_token_ids = \
-                scheduler_output.scheduled_spec_decode_tokens.get(
-                    req_id, ())
-            if spec_token_ids:
-                num_spec_tokens = len(spec_token_ids)
-                start_index = self.input_batch.num_tokens_no_spec[req_index]
-                end_token_index = start_index + num_spec_tokens
-                self.input_batch.token_ids_cpu[req_index, start_index:end_token_index] = spec_token_ids
-                # NOTE(woosuk): `num_tokens` here may include spec tokens.
-                self.input_batch.num_tokens[req_index] += num_spec_tokens
+            self._write_scheduled_spec_tokens(req_id, req_index, scheduler_output)
 
         # Check if the batch has changed. If not, we can skip copying the
         # sampling metadata from CPU to GPU.
@@ -2851,7 +2844,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         for req_id in req_ids_to_add:
             req_state = self.requests[req_id]
             req_index = removed_req_indices.pop() if removed_req_indices else None
-            self.input_batch.add_request(req_state, req_index)
+            req_index = self.input_batch.add_request(req_state, req_index)
+            # A request re-added after a skipped step can have drafts, and so can a new one with one token left
+            # to compute, which the scheduler pads to 1 + K tokens with -1 drafts.
+            self._write_scheduled_spec_tokens(req_id, req_index, scheduler_output)
 
         # Allocate GDN compact base-slots for newly added requests.
         # Non-prefix-caching mode only: with prefix caching the state rows
@@ -2871,6 +2867,26 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if batch_changed:
             self.input_batch.refresh_sampling_metadata()
         return batch_changed
+
+    def _write_scheduled_spec_tokens(self, req_id: str, req_index: int, scheduler_output: "SchedulerOutput") -> None:
+        """Write the drafts scheduled for verification after the request's last real token.
+
+        The model reads its input ids from this row, and the rejection sampler
+        takes the drafts from them. Under async speculative decoding the ids
+        are the scheduler's -1 placeholders; _scatter_async_spec_input_ids
+        replaces them for requests that ran in the previous step, and a -1 left
+        in place is rejected. Idempotent: num_tokens is set, not incremented.
+        """
+        spec_token_ids = scheduler_output.scheduled_spec_decode_tokens.get(req_id, ())
+        if not spec_token_ids:
+            return
+        start_index = self.input_batch.num_tokens_no_spec[req_index]
+        end_index = start_index + len(spec_token_ids)
+        assert end_index <= self.max_model_len, (f"Request {req_id} has {len(spec_token_ids)} drafts after "
+                                                 f"{start_index} tokens, past max_model_len {self.max_model_len}.")
+        self.input_batch.token_ids_cpu[req_index, start_index:end_index] = spec_token_ids
+        # NOTE(woosuk): `num_tokens` here may include spec tokens.
+        self.input_batch.num_tokens[req_index] = end_index
 
     @staticmethod
     def _check_readded_request_inputs(req_id: str, req_state: CachedRequestState, num_computed_tokens: int) -> None:
@@ -3493,9 +3509,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         req_id_output_token_ids_lst = \
             self._generate_req_id_output_token_ids_lst(request_ids, \
                                                        pad_to, logits_reqs)
-        sampling_metadata = self.input_batch.make_selective_sampling_metadata(req_id_output_token_ids_lst,
-                                                                              skip_copy=not batch_changed,
-                                                                              spec_decode=spec_decode)
+        sampling_metadata = self.input_batch.make_selective_sampling_metadata(
+            req_id_output_token_ids_lst,
+            skip_copy=not batch_changed,
+            spec_decode=spec_decode,
+            discarded_rows=set(self.invalid_req_indices) if self.use_async_scheduling else ())
         return sampling_metadata
 
     def _thinking_budget_args(self) -> dict[str, Any]:
@@ -5703,7 +5721,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         num_prefills = len(pd_info.prompt_req_ids)
         num_reqs = num_decodes + num_prefills
         if self.use_async_scheduling:
-            self.invalid_req_indices: list[int] = []
+            self.invalid_req_indices = []
         with self.profiler.record_event('internal', 'prepare_input_tensors'):
             prefill_input_data, decode_input_data = self._prepare_inputs(scheduler_output, num_prefills, num_decodes,
                                                                          warmup_mode)
@@ -6036,6 +6054,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             else:
                 sampled_token_ids = torch.empty((0, 1), dtype=torch.int32, device=self.device)
 
+        # Before the previous step's rows are replaced below: they tell which requests verified device drafts.
+        device_draft_req_ids = (self.input_batch.prev_req_id_to_index or {}) if (
+            self.use_async_spec_decode and self._async_spec_draft_token_ids is not None) else {}
+        num_drafts_per_req = self._spec_decode_draft_counts(scheduler_output.scheduled_spec_decode_tokens,
+                                                            self.input_batch.req_ids, num_decodes, device_draft_req_ids)
+
         # Copy some objects so they don't get modified after returning.
         # This is important when using async scheduling.
         req_ids_output_copy = self.input_batch.req_ids.copy()
@@ -6206,7 +6230,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     finished_sending=finished_sending,
                     finished_recving=finished_recving,
                     invalid_block_ids=invalid_block_ids,
-                ))
+                ),
+                num_drafted_tokens_per_req=num_drafts_per_req,
+                num_verified_tokens_per_req=num_drafts_per_req)
             async_output = AsyncHPUModelRunnerOutput(
                 model_runner_output=model_runner_output,
                 sampled_token_ids=sampled_token_ids,
@@ -6239,7 +6265,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 finished_sending=finished_sending,
                 finished_recving=finished_recving,
                 invalid_block_ids=invalid_block_ids,
-            ))
+            ),
+            num_drafted_tokens_per_req=num_drafts_per_req,
+            num_verified_tokens_per_req=num_drafts_per_req)
         if has_kv_transfer_group():
             get_kv_transfer_group().clear_connector_metadata()
 
@@ -6264,6 +6292,35 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             KVConnectorOutput(finished_sending=finished_sending,
                               finished_recving=finished_recving,
                               invalid_block_ids=invalid_block_ids))
+
+    @staticmethod
+    def _spec_decode_draft_counts(scheduled_spec_decode_tokens: Mapping[str, list[int]], req_ids: list[str],
+                                  num_decodes: int, device_draft_req_ids: Mapping[str, int]) -> Optional[list[int]]:
+        """Per row of req_ids, the drafts verified with a real id, reported as drafted and verified.
+
+        None in a step without drafts. Only decode rows verify drafts: a
+        prefill row samples after its last real token. A -1 marks a slot with
+        no draft (an empty ngram proposal, an async placeholder) and is always
+        rejected, so it is not counted. Under async speculative decoding the
+        requests in device_draft_req_ids verified the previous step's device
+        drafts in every slot (_scatter_async_spec_input_ids).
+
+        Unlike upstream, drafted is not what the drafter proposed: when the
+        scheduler trims the drafts (token budget, grammar), both counts are the
+        scheduled real drafts, so the acceptance rate is higher than upstream's.
+        """
+        if not scheduled_spec_decode_tokens:
+            return None
+        counts = []
+        for i, req_id in enumerate(req_ids):
+            draft_token_ids = scheduled_spec_decode_tokens.get(req_id, ())
+            if i >= num_decodes:
+                counts.append(0)
+            elif req_id in device_draft_req_ids:
+                counts.append(len(draft_token_ids))
+            else:
+                counts.append(sum(token_id != PLACEHOLDER_TOKEN_ID for token_id in draft_token_ids))
+        return counts
 
     def _uses_mamba2_spec_decode(self) -> bool:
         """Whether decode steps verify draft tokens through Mamba2 layers."""
@@ -7237,6 +7294,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                       (self.max_num_tokens - len(decode_seq_lengths)) // (decode_num_tokens - 1))
             for k, dsl in enumerate(decode_seq_lengths):
                 num_request_tokens = decode_num_tokens if k < num_with_drafts else 1
+                if num_request_tokens > 1:
+                    # The drafts follow the request's tokens and must stay within max_model_len, as a real request's
+                    # do. _generate_seq_lengths leaves room for them only for EAGLE-style drafters.
+                    dsl = min(dsl, self.max_model_len - num_request_tokens)
                 self._add_dummy_request(requests,
                                         scheduled_tokens,
                                         num_computed_tokens=dsl,
@@ -9037,6 +9098,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # positional arg to NgramProposer.propose(). Pass the statically
         # configured count to match the new signature.
         num_speculative_tokens = self.speculative_config.num_speculative_tokens
+        # The drafter keeps max_num_seqs rows of results, but the warmup batch grows to the largest decode bucket,
+        # which can be larger. Its numba kernel does not check bounds, so grow the rows before it writes past them.
+        drafter = self.drafter
+        num_rows = len(sampled_token_ids)
+        if num_rows > drafter.valid_ngram_num_drafts.shape[0]:
+            drafter.valid_ngram_draft = np.zeros((num_rows, drafter.k), dtype=np.int32)
+            drafter.valid_ngram_num_drafts = np.zeros(num_rows, dtype=np.int32)
         draft_token_ids = self.drafter.propose(
             num_speculative_tokens,
             sampled_token_ids,

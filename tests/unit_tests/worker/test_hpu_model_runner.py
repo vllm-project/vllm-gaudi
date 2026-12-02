@@ -580,6 +580,100 @@ def test_update_states_async_readded_request_with_older_placeholders_passes(mode
     assert model_runner.input_batch.num_prompt_tokens[row] == 3
 
 
+def _readd_with_drafts(model_runner, req_id: str, drafts: list[int], in_batch: tuple[str, ...] = ()) -> int:
+    """Schedule req_id, left out of the last step, again as a decode verifying drafts, next to the in_batch
+    requests' plain decodes; returns its row."""
+    req_state = model_runner.requests[req_id]
+    num_tokens = req_state.num_tokens
+    cached = CachedRequestData(req_ids=[req_id],
+                               new_token_ids=[[]],
+                               new_block_ids=[None],
+                               num_computed_tokens=[num_tokens - 1],
+                               num_output_tokens=[len(req_state.output_token_ids)])
+    num_scheduled_tokens = {req_id: 1 + len(drafts), **{r: 1 for r in in_batch}}
+    model_runner._update_states(
+        _empty_step(scheduled_cached_reqs=cached,
+                    num_scheduled_tokens=num_scheduled_tokens,
+                    total_num_scheduled_tokens=sum(num_scheduled_tokens.values()),
+                    scheduled_spec_decode_tokens={req_id: drafts}))
+    return model_runner.input_batch.req_id_to_index[req_id]
+
+
+def test_update_states_readded_request_gets_its_drafts(model_runner, dist_init):
+    """A request re-added after a skipped step verifies the drafts the scheduler sent, not what its row held."""
+    req_id = "req_0"
+    model_runner.use_async_scheduling = False
+    model_runner._update_states(_new_request_step(req_id, [1, 2, 3], SamplingParams()))
+    model_runner.requests[req_id].output_token_ids.append(4)
+    model_runner._update_states(_empty_step())
+    assert not _is_req_scheduled(model_runner, req_id)
+    # Whatever the row held before; it must not be read as drafts.
+    model_runner.input_batch.token_ids_cpu[0, :] = 99
+
+    row = _readd_with_drafts(model_runner, req_id, [7, 8])
+    batch = model_runner.input_batch
+    assert batch.num_tokens_no_spec[row] == 4
+    assert batch.num_tokens[row] == 6
+    assert batch.token_ids_cpu[row, :6].tolist() == [1, 2, 3, 4, 7, 8]
+
+
+def test_update_states_readded_request_gets_its_drafts_in_a_reused_row(model_runner, dist_init):
+    """The re-added request lands in a row that condense emptied, which still holds the moved request's tokens."""
+    model_runner.use_async_scheduling = False
+    model_runner._update_states(
+        _new_requests_step({
+            "req_a": [1, 2, 3],
+            "req_b": [1, 2, 3],
+            "req_c": [11, 12, 13, 14, 15, 16]
+        }, SamplingParams()))
+    batch = model_runner.input_batch
+    assert [batch.req_id_to_index[r] for r in ("req_a", "req_b", "req_c")] == [0, 1, 2]
+    model_runner.requests["req_a"].output_token_ids.append(4)
+    # req_a is left out: condense moves req_c from row 2 to row 0, and row 2 keeps req_c's tokens.
+    model_runner._update_states(_empty_step(num_scheduled_tokens={
+        "req_b": 1,
+        "req_c": 1
+    }, total_num_scheduled_tokens=2))
+    assert batch.req_id_to_index["req_c"] == 0
+    assert batch.token_ids_cpu[2, 4:6].tolist() == [15, 16]
+
+    row = _readd_with_drafts(model_runner, "req_a", [7, 8], in_batch=("req_b", "req_c"))
+    assert row == 2
+    assert batch.num_tokens[row] == batch.num_tokens_no_spec[row] + 2
+    assert batch.token_ids_cpu[row, :6].tolist() == [1, 2, 3, 4, 7, 8]
+    # Writing again (in-batch rows get the same write) does not count the drafts twice.
+    model_runner._write_scheduled_spec_tokens("req_a", row, _empty_step(scheduled_spec_decode_tokens={"req_a": [7, 8]}))
+    assert batch.num_tokens[row] == 6
+
+
+def test_new_request_padded_with_placeholder_drafts_samples_its_last_token(model_runner, dist_init):
+    """The scheduler pads a new request with one token left to compute (prompt cached up to its last token, resumed
+    request) to 1 + K tokens with -1 drafts. It samples after its last real token, not after the placeholders."""
+    req_id = "req_0"
+    model_runner.use_async_scheduling = False
+    new_req = NewRequestData(req_id=req_id,
+                             prompt_token_ids=[1, 2, 3, 4, 5],
+                             mm_features=[],
+                             sampling_params=SamplingParams(),
+                             pooling_params=None,
+                             block_ids=([0], ),
+                             num_computed_tokens=4,
+                             lora_request=None,
+                             prefill_token_ids=[1, 2, 3, 4, 5])
+    model_runner._update_states(
+        _empty_step(scheduled_new_reqs=[new_req],
+                    num_scheduled_tokens={req_id: 3},
+                    total_num_scheduled_tokens=3,
+                    scheduled_spec_decode_tokens={req_id: [-1, -1]}))
+    batch = model_runner.input_batch
+    row = batch.req_id_to_index[req_id]
+    assert batch.num_tokens[row] == batch.num_tokens_no_spec[row] + 2
+    assert batch.token_ids_cpu[row, 4:7].tolist() == [5, -1, -1]
+    contents, _ = model_runner._extract_prefill_batch_contents(1, 0, [3])
+    # Scheduled positions 0, 1, 2 are the last prompt token and the two placeholders.
+    assert [c.logits_positions for c in contents if c.req_ids] == [[[0]]]
+
+
 def test_update_states_kv_load_failure_drops_discarded_output(model_runner, dist_init, monkeypatch):
     """A sync KV-load failure rolls the request back and the scheduler discards the token the failed step sampled.
     The runner drops it too, and the chunked recompute samples once, at the end of its last chunk."""
