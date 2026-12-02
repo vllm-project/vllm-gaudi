@@ -38,6 +38,13 @@ _run_basic_load_generate_test() {
     echo "✅ Test with basic model passed."
 }
 
+# Qwen2-MoE: upstream serves it on the Transformers backend; the plugin builds it with the HPU Qwen3-MoE model
+_run_qwen2_moe_load_generate_test() {
+    echo "➡️ Testing Qwen1.5-MoE-A2.7B..."
+    VLLM_SKIP_WARMUP=true python -u "${VLLM_GAUDI_PREFIX}/tests/full_tests/generate.py" --model Qwen/Qwen1.5-MoE-A2.7B
+    echo "✅ Test with Qwen1.5-MoE-A2.7B passed."
+}
+
 # Tensor parallel size 2
 _run_tp2_load_generate_test() {
     echo "➡️ Testing tensor parallel size 2 with vllm-hpu plugin v1..."
@@ -58,6 +65,13 @@ _run_mla_moe_load_generate_test() {
     echo "➡️ Testing MLA and MoE with vllm-hpu plugin v1..."
     VLLM_SKIP_WARMUP=true python -u "${VLLM_GAUDI_PREFIX}/tests/full_tests/generate.py" --model deepseek-ai/DeepSeek-V2-Lite-Chat --trust-remote-code
     echo "✅ Test with deepseek v2 lite passed."
+}
+
+# EXAONE 3.5: upstream serves it on the Transformers backend; the plugin maps it onto Llama
+_run_exaone3_load_generate_test() {
+    echo "➡️ Testing EXAONE-3.5-2.4B-Instruct..."
+    VLLM_SKIP_WARMUP=true python -u "${VLLM_GAUDI_PREFIX}/tests/full_tests/generate.py" --model LGAI-EXAONE/EXAONE-3.5-2.4B-Instruct --trust-remote-code
+    echo "✅ Test with EXAONE-3.5-2.4B-Instruct passed."
 }
 
 # Granite + INC test
@@ -649,7 +663,8 @@ run_load_generate_a_parallel() {
         _run_llama3_70b_inc_dynamic_quant_load_generate_test 1 \
         _run_gptq_load_generate_test 1 \
         _run_deepseek_v2_inc_load_generate_test 1 \
-        _run_qwen2_5_vl_load_generate_test 1
+        _run_qwen2_5_vl_load_generate_test 1 \
+        _run_qwen2_moe_load_generate_test 1
 }
 
 # Load and generate, single-card tests (1 card each)
@@ -662,7 +677,8 @@ run_load_generate_b_parallel() {
         _run_qwen3_vl_load_generate_test 1 \
         _run_mistral3_load_generate_test 1 \
         _run_granite_4_h_load_generate_test 1 \
-        _run_qwen3_inc_dynamic_load_generate_test 1
+        _run_qwen3_inc_dynamic_load_generate_test 1 \
+        _run_exaone3_load_generate_test 1
 }
 
 # Load and generate, the shortest single-card tests (1 card each)
