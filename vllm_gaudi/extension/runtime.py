@@ -60,20 +60,23 @@ def get_config(**overrides):
 
 
 def _reject_unsupported_env_combinations(config):
-    """Fail fast on environment combinations observed to break serving silently.
+    """Fail fast on environment combinations observed to break serving.
 
-    Disabling the Habana eager pipeline with the eager PT bridge backend is
-    the silent-death combination from issue #1855: long streamed requests hang
-    mid-generation with no server-side error while every health signal stays
-    green. The hang lives below the Python layer, so the engine refuses to
-    start instead of serving traffic it cannot complete.
+    Disabling the Habana eager pipeline with the eager PT bridge backend
+    can stall generation (see issue 1855) or crash the EngineCore: long
+    streamed requests hang mid-generation or the EngineCore dies while
+    health signals stay green. The failure lives below the Python layer,
+    so the engine refuses to start instead of serving traffic it cannot
+    complete.
     """
+    if config.get('VLLM_DEVELOPER_MODE'):
+        return
     raw = os.environ.get('PT_HPU_EAGER_PIPELINE_ENABLE')
     if raw not in (None, '') and not boolean(raw) and config.get('bridge_mode') == 'eager':
         raise RuntimeError(f'PT_HPU_EAGER_PIPELINE_ENABLE={raw} disables the Habana eager pipeline, '
                            'which is not supported on the eager PT bridge backend: long streamed requests '
-                           'can hang mid-generation with no server-side error while the engine stays '
-                           'healthy (https://github.com/vllm-project/vllm-gaudi/issues/1855). '
+                           'can stall generation (see https://github.com/vllm-project/vllm-gaudi/issues/1855) '
+                           'or cause EngineCore failure while the engine appears healthy. '
                            'Unset PT_HPU_EAGER_PIPELINE_ENABLE (the default, 1, enables the pipeline) '
                            'or set it explicitly to 1 and restart.')
 
