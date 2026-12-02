@@ -8,9 +8,9 @@ from vllm_gaudi.extension.runtime import clear_config, finalize_config, get_conf
 # Values that a real boot derives from the installed Habana stack (device,
 # plugin build, engine version) are injected through get_config(**overrides) —
 # the seam get_config already exposes — so the guard logic can be exercised
-# on any machine. The flag under test, PT_HPU_EAGER_PIPELINE_ENABLE, flows
-# through the real parse surface: it is read from os.environ at finalize
-# time, exactly as at boot.
+# without the Habana stack installed. The flag under test,
+# PT_HPU_EAGER_PIPELINE_ENABLE, flows through the real parse surface: it is
+# read from os.environ at finalize time, exactly as at boot.
 
 _HERMETIC_BOOT = {
     'hw': 'cpu',
@@ -35,9 +35,10 @@ def _finalize_boot(monkeypatch, bridge_mode, **boot_env):
 
 @pytest.mark.parametrize('value', ['0', 'false', 'off', 'no'])
 def test_finalize_rejects_disabled_eager_pipeline_in_eager_mode(monkeypatch, value):
-    # Disabling the Habana eager pipeline on the eager backend is the
-    # silent-death combination from issue #1855: streamed requests hang
-    # mid-generation with no server-side error. Startup must fail loudly.
+    # Disabling the Habana eager pipeline on the eager backend can stall
+    # generation (see issue 1855) or crash the EngineCore: streamed requests
+    # hang mid-generation or the EngineCore dies with no server-side error.
+    # Startup must fail loudly.
     with pytest.raises(RuntimeError) as excinfo:
         _finalize_boot(monkeypatch, bridge_mode='eager', PT_HPU_EAGER_PIPELINE_ENABLE=value)
     message = str(excinfo.value)
