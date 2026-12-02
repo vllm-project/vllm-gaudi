@@ -31,7 +31,7 @@ The data comes from [lm-eval](https://github.com/EleutherAI/lm-evaluation-harnes
 
 ### Device Type
 
-Calibrate on the same device type that you use for inference. The scales depend on the device, so scales generated on Intel® Gaudi® 3 cannot be reused on Intel® Gaudi® 2, and vice versa. The device type is part of every output path, so calibrations for both device types can share one output directory.
+Run calibration on Intel® Gaudi® 3, the device you use for inference. The scales depend on the device, so scales collected with earlier releases on Intel® Gaudi® 2 cannot be reused on Intel® Gaudi® 3. Recalibrate such models on Intel® Gaudi® 3. The device type is part of every output path, so calibrations for different device types can share one output directory.
 
 ## Output Layout
 
@@ -69,7 +69,7 @@ The tensor parallel size must match the world size of the files in `<device>/`: 
 
 ## Prerequisites
 
-- An Intel® Gaudi® 2 or Intel® Gaudi® 3 machine with vLLM and vLLM Hardware Plugin for Intel® Gaudi® installed (see [Installation](../../getting_started/installation.md)).
+- An Intel® Gaudi® 3 machine with vLLM and vLLM Hardware Plugin for Intel® Gaudi® installed (see [Installation](../../getting_started/installation.md)).
 - The calibration dependencies: `pip install -r calibration/requirements.txt` (`lm_eval>=0.4.12`, `datasets`, `Pillow`, and `ray`, which lm-eval's multimodal vLLM model imports). Do not install `lm_eval[vllm]`, because it replaces the HPU build of vLLM with the one from PyPI.
 - Access to the model and to the datasets of the lm-eval tasks, either through the Hugging Face Hub or a local cache.
 - Enough HPUs for the tensor parallel size of the run. A model that does not fit on one card needs `--tp`.

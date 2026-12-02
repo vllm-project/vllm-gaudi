@@ -17,7 +17,7 @@ The unified files are written next to the original ones in `<output_dir>/<model_
 To unify an existing calibration, use the `unify` subcommand on the `<device>` directory:
 
 ```bash
-vllm-gaudi-calibrate unify -m <output_dir>/llama-3.1-405b-instruct/g2 -r 8
+vllm-gaudi-calibrate unify -m <output_dir>/llama-3.1-405b-instruct/g3 -r 8
 ```
 
 Without `-o`, the files are written in place. The source world size is read from the `*_mod_list.json` files, so the directory must contain the measurements of one calibration run only.
@@ -60,7 +60,7 @@ The KV cache fix (`postprocess`) is already applied by `run`, so the unified fil
 
 ## Multi-Node Calibration with Ray
 
-Models that need more cards than one node has, such as Llama 3.1 405B with tensor parallelism 16 on two Intel® Gaudi® 2 nodes, are calibrated on a Ray cluster with `--multi-node`. Run the procedure in a [Gaudi PyTorch container](https://docs.habana.ai/en/latest/Installation_Guide/Additional_Installation/Docker_Installation.html#use-intel-gaudi-containers) on every node.
+Models that need more cards than one node has, such as Llama 3.1 405B with tensor parallelism 16 on two Intel® Gaudi® 3 nodes, are calibrated on a Ray cluster with `--multi-node`. Run the procedure in a [Gaudi PyTorch container](https://docs.habana.ai/en/latest/Installation_Guide/Additional_Installation/Docker_Installation.html#use-intel-gaudi-containers) on every node.
 
 Requirements:
 
@@ -73,7 +73,7 @@ Procedure:
 1. Check that all Intel® Gaudi® NIC ports are up. Run these commands on the host, not inside the container:
 
     ```bash
-    cd /opt/habanalabs/qual/gaudi2/bin
+    cd /opt/habanalabs/qual/gaudi3/bin
     ./manage_network_ifs.sh --status
     # All the ports should be in the 'up' state, you may try flipping the state
     ./manage_network_ifs.sh --down
@@ -111,7 +111,7 @@ Procedure:
 5. Serve the model with the printed command, for example:
 
     ```bash
-    QUANT_CONFIG=<nfs-path>/fp8_output/llama-3.1-405b-instruct/maxabs_quant_g2.json \
+    QUANT_CONFIG=<nfs-path>/fp8_output/llama-3.1-405b-instruct/maxabs_quant_g3.json \
         vllm serve meta-llama/Llama-3.1-405B-Instruct --quantization inc --kv-cache-dtype fp8_inc --tensor-parallel-size 8
     ```
 

@@ -42,7 +42,7 @@ Before you start, familiarize with [notes and recommendations](#notes-and-recomm
 
 ### Device Recommendation
 
-For calibration, use the same device type that you plan to use for inference. The generated measurements are device-dependent, so scales collected on Intel® Gaudi® 3 cannot be reused on Intel® Gaudi® 2, and vice versa. Using measurements generated on a different device type may cause accuracy issues.
+Run calibration on Intel® Gaudi® 3, the device you use for inference. The generated measurements are device-dependent, so scales collected with earlier releases on Intel® Gaudi® 2 cannot be reused on Intel® Gaudi® 3. Recalibrate such models on Intel® Gaudi® 3. Using measurements generated on a different device type may cause accuracy issues.
 
 ### Mandatory Parameters
 
