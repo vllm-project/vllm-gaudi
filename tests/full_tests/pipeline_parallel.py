@@ -81,11 +81,21 @@ def _engine_kwargs(args: argparse.Namespace, role: str) -> dict:
                       tensor_parallel_size=args.tensor_parallel_size)
         if args.chunked_prefill:
             kwargs.update(enable_chunked_prefill=True, max_num_batched_tokens=256)
+        if args.kv_offloading:
+            kwargs.update(kv_transfer_config={
+                "kv_connector": "OffloadingConnector",
+                "kv_role": "kv_both",
+                "kv_connector_extra_config": {
+                    "cpu_bytes_to_use": 1 << 30
+                },
+            },
+                          disable_log_stats=False)
     return kwargs
 
 
 def _prompts(args: argparse.Namespace) -> list:
-    prompts: list = PROMPTS + [LONG_PROMPT] if args.chunked_prefill else PROMPTS
+    # The long prompt fills whole KV cache blocks, the only ones the offloading connector stores and loads.
+    prompts: list = PROMPTS + [LONG_PROMPT] if args.chunked_prefill or args.kv_offloading else PROMPTS
     if args.image:
         # Image prompts between text ones, so that batches mix the two.
         image_prompts = [{
@@ -114,6 +124,13 @@ def _run_role(args: argparse.Namespace) -> None:
         return
     params = SamplingParams(temperature=0.0, max_tokens=args.max_tokens, ignore_eos=True)
     outputs = llm.generate(_prompts(args), params)
+    long_prompt_loaded = None
+    if args.kv_offloading and args.role == "pp":
+        # Drop the device prefix cache and generate again: the long prompt's KV cache now comes back from the CPU
+        # on every stage (the short prompts fill no whole block, so they are recomputed).
+        assert llm.reset_prefix_cache(), "the device prefix cache was not reset"
+        outputs = llm.generate(_prompts(args), params)
+        long_prompt_loaded = outputs[_prompts(args).index(LONG_PROMPT)].num_cached_tokens or 0
     agree = _argmax_agreement(llm, args.score, _prompts(args)) if args.score else None
     result = {
         "pipeline_parallel_size": config.parallel_config.pipeline_parallel_size,
@@ -121,6 +138,7 @@ def _run_role(args: argparse.Namespace) -> None:
         "prompt_token_ids": [list(o.prompt_token_ids) for o in outputs],
         "token_ids": [list(o.outputs[0].token_ids) for o in outputs],
         "argmax_agreement": agree,
+        "long_prompt_loaded_tokens": long_prompt_loaded,
     }
     with open(args.out, "w") as f:
         json.dump(result, f)
@@ -188,6 +206,9 @@ def main() -> None:
                         action="store_true",
                         help="embed the prompts instead and compare the embeddings with the reference's")
     parser.add_argument("--min-cosine", type=float, default=0.99, help="minimum embedding cosine similarity")
+    parser.add_argument("--kv-offloading",
+                        action="store_true",
+                        help="CPU offloading connector in the split run; the long prompt's KV cache is loaded back")
     parser.add_argument("--max-tokens", type=int, default=64)
     parser.add_argument("--min-agree", type=float, default=0.9, help="minimum argmax-token fraction per request")
     parser.add_argument("--prefix-tokens", type=int, default=4, help="first tokens compared with the reference")
@@ -227,6 +248,9 @@ def main() -> None:
     assert all(len(t) == args.max_tokens for t in pp["token_ids"]), "a request did not finish"
     assert min(agree) >= args.min_agree, (f"tokens stop following their context (min argmax fraction "
                                           f"{min(agree):.4f} < {args.min_agree})")
+    if args.kv_offloading:
+        print(f"long prompt tokens loaded from the CPU: {pp['long_prompt_loaded_tokens']}")
+        assert pp["long_prompt_loaded_tokens"] > 0, "the long prompt's KV cache was not loaded back from the CPU"
     assert prefix >= args.min_prefix_match, (f"first {n} tokens differ from the reference ({prefix:.3f} of the "
                                              f"requests agree < {args.min_prefix_match})")
 
