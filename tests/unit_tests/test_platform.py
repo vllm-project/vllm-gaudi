@@ -694,6 +694,8 @@ _UNSUPPORTED_WITH_PIPELINE_PARALLELISM = [
     ("speculative decoding with pipeline parallelism", lambda c: setattr(c, "speculative_config", _spec_config())),
     ("pooling models with pipeline parallelism", lambda c: setattr(c.model_config, "runner_type", "pooling")),
     ("multimodal models with pipeline parallelism", lambda c: setattr(c.model_config, "is_multimodal_model", True)),
+    ("sequence-parallel MoE with pipeline parallelism",
+     lambda c: setattr(c.parallel_config, "use_sequence_parallel_moe", True)),
 ]
 
 

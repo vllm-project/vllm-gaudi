@@ -442,8 +442,12 @@ class HpuPlatform(Platform):
             unsupported.append("prefill context parallel")
         # The HPU runner passes intermediate tensors between pipeline stages on the generation path only: the
         # pooling forward and the speculative decoding drafters do not. Multimodal models fail to load on later
-        # stages (weights of modules that stage does not load are left on the meta device).
+        # stages (weights of modules that stage does not load are left on the meta device). Sequence-parallel MoE
+        # is refused for every model: the HPU DeepSeek-V2 and Qwen3-Next forwards hand the next stage hidden states
+        # chunked over the TP ranks, and no model has been validated with it on HPU.
         if getattr(parallel_config, "pipeline_parallel_size", 1) > 1:
+            if getattr(parallel_config, "use_sequence_parallel_moe", False):
+                unsupported.append("sequence-parallel MoE with pipeline parallelism")
             if spec is not None:
                 unsupported.append("speculative decoding with pipeline parallelism")
             if getattr(model_config, "runner_type", None) == "pooling":
