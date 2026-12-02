@@ -961,10 +961,13 @@ class HPUWorker(WorkerBase):
             logger.info(msg)
             self.model_sleeping = True
 
-        # Handle KV cache - discard it
+        self._discard_kv_cache("sleep mode")
+
+    def _discard_kv_cache(self, purpose: str) -> None:
+        """Free the KV cache by dropping every reference to it; wake_up(tags=["kv_cache"]) allocates it again."""
         if self.kv_cache_sleeping:
-            logger.warning("KV cache has already been discarded by calling sleep method and it has not been "
-                           "reinitialized by calling wake up method yet, skipping discarding it again")
+            logger.warning("KV cache has already been discarded and it has not been reinitialized by calling "
+                           "wake up method yet, skipping discarding it again")
         elif self.kv_cache_config is None:
             logger.warning("KV cache has not been initialized yet, skipping discarding it")
         else:
@@ -976,9 +979,34 @@ class HPUWorker(WorkerBase):
                     forward_context[layer_name].kv_cache = None
                 gc.collect()
                 torch.hpu.synchronize()
-            msg = f"Discarding KV cache for sleep mode took {m.get_summary_string()}"
+            msg = f"Discarding KV cache for {purpose} took {m.get_summary_string()}"
             logger.info(msg)
             self.kv_cache_sleeping = True
+
+    def discard(self, tags: tuple[str, ...]) -> None:
+        """Free the device memory of the given tags without keeping its contents.
+
+        Used by ``release_kv_cache_memory()``. Only ``"kv_cache"`` is supported; the weights stay on the device
+        and ``wake_up(tags=["kv_cache"])`` allocates the cache again.
+
+        Args:
+            tags: Memory tags to discard.
+
+        Raises:
+            RuntimeError: For another tag, in lazy mode with HPU graphs, or with a KV connector.
+        """
+        unsupported = sorted(set(tags) - {"kv_cache"})
+        if unsupported:
+            raise RuntimeError(f"Selective discard on HPU supports only the 'kv_cache' tag, got {unsupported}.")
+        if htorch.utils.internal.is_lazy() and not self.model_config.enforce_eager:
+            raise RuntimeError("Discarding the KV cache on HPU is supported only in torch.compile mode "
+                               "or with enforce_eager.")
+        # HPU frees by dropping references, so a connector would keep the old tensors alive and register the
+        # reallocated cache a second time on wake-up.
+        if has_kv_transfer_group():
+            raise RuntimeError("Discarding the KV cache on HPU is not supported with a KV connector.")
+        if "kv_cache" in tags:
+            self._discard_kv_cache("release_kv_cache_memory")
 
     def wake_up(self, tags: list[str] | None = None) -> None:
         """Wake up the worker from sleep mode.
@@ -987,6 +1015,11 @@ class HPUWorker(WorkerBase):
         Args:
             tags: Optional list of tags (kept for interface compatibility)
         """
+        # The executor marks a tag sleeping even when discard() refused it (lazy mode, for one), and only a wake-up
+        # clears the tag. Nothing is asleep then, so do not refuse it.
+        if not (self.model_sleeping or self.kv_cache_sleeping):
+            logger.warning("Neither the model nor the KV cache is in a sleep mode, skipping the wake up")
+            return
         assert not htorch.utils.internal.is_lazy(
         ) or self.model_config.enforce_eager, "Sleep mode is supported only for torch.compile mode"
 
