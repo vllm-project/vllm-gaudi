@@ -128,7 +128,8 @@ def load_user_config(path: str | os.PathLike[str], *, base_dir: str | os.PathLik
         base_dir: Directory a relative ``dump_stats_path`` is resolved against, normally the invoking cwd.
 
     Raises:
-        ValueError: If the file is not a JSON object or has no ``dump_stats_path``.
+        ValueError: If the file is not a JSON object or has no ``dump_stats_path``; a dynamic
+            quantization config without one gets its own message, as it needs no calibration.
     """
     with open(path, encoding="utf-8") as handle:
         config = json.load(handle)
@@ -136,6 +137,10 @@ def load_user_config(path: str | os.PathLike[str], *, base_dir: str | os.PathLik
         raise ValueError(f"{path}: an INC config must be a JSON object")
     dump = config.get("dump_stats_path")
     if not isinstance(dump, str) or not dump:
+        if config.get("dynamic_quantization") is True:
+            # INC reads no stats files in dynamic mode, so such a config is served without calibration.
+            raise ValueError(f"{path}: a dynamic_quantization config reads no measurements and needs no calibration; "
+                             "set it as QUANT_CONFIG when serving")
         raise ValueError(f"{path}: dump_stats_path is required")
     if not os.path.isabs(dump):
         config["dump_stats_path"] = os.path.normpath(os.path.join(os.fspath(base_dir), dump))

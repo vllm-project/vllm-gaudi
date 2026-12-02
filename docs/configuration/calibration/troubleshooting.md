@@ -107,6 +107,7 @@ If every rank logs its `world_size` with `backend=hccl` and the measure phase th
 | `--unify-to-tp N must be smaller than --tp M and divide it` | Choose a target that divides the measured tensor parallel size. |
 | `Measurements of several world sizes [...] found` | The `unify` subcommand found module lists of several calibration runs in one directory. Run `unify` on a directory that holds one calibration run. |
 | `<N> experts do not split evenly across <M> ranks` | Choose an expert parallel size that divides the number of experts. |
+| `<file>: a dynamic_quantization config reads no measurements and needs no calibration; set it as QUANT_CONFIG when serving` | A config with `"dynamic_quantization": true` and no `dump_stats_path`, such as the `maxabs_quant_dynamic_quantization*.json` templates, was passed with `--measure-config` or `--quant-config`. Dynamic quantization computes the scales at runtime, so serve with the file as `QUANT_CONFIG` without calibrating. |
 | `Unsupported HPU device ...` | Calibration supports Intel® Gaudi® 2 and Intel® Gaudi® 3. |
 | `Cannot detect the HPU (...); pass --device g2 or --device g3` | The device is detected from the HPU by default. On a host without an HPU, pass `--device` to `print-config` or to `run --dry-run`. |
 | `<dir> holds a finished calibration, which a dry run would change without recalibrating` | A dry run writes the configs, and the quant config is the one that serving uses. Preview with `print-config`, or dry-run into another output directory. |

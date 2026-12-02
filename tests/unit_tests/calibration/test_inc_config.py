@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -106,6 +107,17 @@ def test_load_user_config_rejects_invalid(tmp_path, content):
     cfg.write_text(content)
     with pytest.raises(ValueError):
         load_user_config(cfg, base_dir=tmp_path)
+
+
+@pytest.mark.parametrize("name", [
+    "maxabs_quant_dynamic_quantization.json",
+    "maxabs_quant_dynamic_quantization_all_layers.json",
+    "maxabs_quant_dynamic_quantization_weight_pcs_pow2.json",
+])
+def test_load_user_config_points_dynamic_templates_to_serving(tmp_path, name):
+    template = Path(__file__).parents[3] / "calibration" / "quantization_config" / name
+    with pytest.raises(ValueError, match="needs no calibration; set it as QUANT_CONFIG when serving"):
+        load_user_config(template, base_dir=tmp_path)
 
 
 def test_resolve_configs_aligns_dump_stats_path(tmp_path):
