@@ -693,7 +693,8 @@ def test_replayssm_is_refused_at_startup(use_replayssm):
 _UNSUPPORTED_WITH_PIPELINE_PARALLELISM = [
     ("speculative decoding with pipeline parallelism", lambda c: setattr(c, "speculative_config", _spec_config())),
     ("pooling models with pipeline parallelism", lambda c: setattr(c.model_config, "runner_type", "pooling")),
-    ("multimodal models with pipeline parallelism", lambda c: setattr(c.model_config, "is_multimodal_model", True)),
+    ("Ernie 4.5 VL MoE with pipeline parallelism",
+     lambda c: setattr(c.model_config, "architecture", "Ernie4_5_VLMoeForConditionalGeneration")),
     ("sequence-parallel MoE with pipeline parallelism",
      lambda c: setattr(c.parallel_config, "use_sequence_parallel_moe", True)),
 ]
@@ -711,6 +712,12 @@ def test_features_without_pipeline_parallel_support_fail_at_startup(feature, ena
         return
     with pytest.raises(ValueError, match=f"HPU does not support: {re.escape(feature)}\\."):
         _run_check_and_update_config(vllm_config)
+
+
+def test_multimodal_models_pass_startup_with_pipeline_parallelism():
+    vllm_config = _engine_config(pipeline_parallel_size=2)
+    vllm_config.model_config.is_multimodal_model = True
+    _run_check_and_update_config(vllm_config)
 
 
 @pytest.mark.parametrize("pipeline_parallel_size, expected", [(1, True), (2, False)])

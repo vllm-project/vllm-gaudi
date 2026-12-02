@@ -7647,6 +7647,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         return None
 
     def warmup_multimodal_graphs(self, buckets):
+        if not self.is_first_pp_rank:
+            # Only the first PP rank runs the encoder; later ranks have no vision tower.
+            return
 
         phase = 'Graph/Multimodal'
         from vllm.multimodal.encoder_budget import MultiModalBudget

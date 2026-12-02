@@ -75,7 +75,8 @@ class HpuGemma4Model(UpstreamGemma4Model):
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
-            if per_layer_inputs is not None:
+            # Later stages get per_layer_inputs=None from the multimodal wrapper: take them from the previous stage.
+            if "per_layer_inputs" in intermediate_tensors.tensors:
                 per_layer_inputs = intermediate_tensors["per_layer_inputs"]
 
         residual = None
