@@ -40,6 +40,8 @@ logger = logging.getLogger(__name__)
 PHASE_ENV_DEFAULTS = {"VLLM_SKIP_WARMUP": "true", "PT_HPU_WEIGHT_SHARING": "0"}
 TP_ENV_DEFAULTS = {"PT_HPU_ENABLE_LAZY_COLLECTIVES": "true"}
 TERMINATE_TIMEOUT_S = 30
+# Cards in one Gaudi server. vLLM does not pick Ray on HPU for a world size larger than a node.
+CARDS_PER_NODE = 8
 
 
 class CalibrationError(RuntimeError):
@@ -347,7 +349,8 @@ def serve_command(args: CalibrationArgs,
     The measurement files of an expert parallel run hold the experts of each rank, so the
     model must be served with expert parallelism as well, unless it was unified to one card.
     The model loading arguments are kept so the same artifacts are served; ``hf_token`` is not
-    printed.
+    printed. A world size larger than one node is served on Ray, which vLLM does not select by
+    itself on HPU.
     """
     parts = [f"QUANT_CONFIG={shlex.quote(str(layout.quant_config))}", "vllm", "serve", shlex.quote(args.model)]
     for key in MODEL_LOADING_ARGS:
@@ -360,6 +363,8 @@ def serve_command(args: CalibrationArgs,
     parts += ["--kv-cache-dtype", "fp8_inc", "--tensor-parallel-size", str(serve_world)]
     if args.expand_to_ep is not None or (expert_parallel and serve_world > 1):
         parts.append("--enable-expert-parallel")
+    if serve_world > CARDS_PER_NODE:
+        parts += ["--distributed-executor-backend", "ray"]
     if args.trust_remote_code:
         parts.append("--trust-remote-code")
     return " ".join(parts)

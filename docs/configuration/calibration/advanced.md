@@ -41,7 +41,7 @@ The following diagram presents an example in which calibration is performed on 2
 vllm-gaudi-calibrate run deepseek-ai/DeepSeek-R1 -o <output_dir> --tp 8 --expand-to-ep 16
 ```
 
-The printed serve command then uses `--tensor-parallel-size 16 --enable-expert-parallel`. `--expand-to-ep` requires a MoE model, and the number of experts must divide evenly by the target size. The expanded files are measurement files only; INC computes the scales from them when the model is served.
+The printed serve command then uses `--tensor-parallel-size 16 --enable-expert-parallel --distributed-executor-backend ray`. Serving on more cards than one node has (8) needs a Ray cluster, see [Multi-Node Calibration with Ray](#multi-node-calibration-with-ray), because vLLM does not select the Ray backend by itself on HPU. `--expand-to-ep` requires a MoE model, and the number of experts must divide evenly by the target size. The expanded files are measurement files only; INC computes the scales from them when the model is served.
 
 To expand an existing calibration to several sizes, run the subcommands with separate output directories. The following example calibrates DeepSeek-R1 on 8 cards and prepares deployments on 16 and 32 cards:
 
@@ -114,6 +114,8 @@ Procedure:
     QUANT_CONFIG=<nfs-path>/fp8_output/llama-3.1-405b-instruct/maxabs_quant_g2.json \
         vllm serve meta-llama/Llama-3.1-405B-Instruct --quantization inc --kv-cache-dtype fp8_inc --tensor-parallel-size 8
     ```
+
+Without `--unify-to-tp`, the printed command serves on all 16 cards and adds `--distributed-executor-backend ray`; run it on the head node of the Ray cluster.
 
 You do not need to export `QUANT_CONFIG` before starting Ray. The tool sets it for each phase, and the plugin forwards it to the Ray workers.
 

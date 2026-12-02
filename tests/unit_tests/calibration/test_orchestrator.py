@@ -11,6 +11,7 @@ import pytest
 from vllm_gaudi.calibration import orchestrator
 from vllm_gaudi.calibration.args import CalibrationArgs
 from vllm_gaudi.calibration.detect import ModelInfo
+from vllm_gaudi.calibration.layout import OutputLayout
 from vllm_gaudi.calibration.orchestrator import CalibrationError, build_phase_env, run_calibration
 
 from .measurement_data import PREFIX, SCALES_PREFIX, measure_nodes, scale_nodes, write_measure_run, write_rank
@@ -279,6 +280,32 @@ def test_serve_command_keeps_model_loading_args(tmp_path):
     assert json.loads(argv[argv.index("--hf-overrides") + 1]) == {"rope_scaling": None}
     assert "hf_secret" not in manifest["serve_command"]
     assert "--max-model-len" not in argv
+
+
+@pytest.mark.parametrize(("kwargs", "serve_world", "ray"), [
+    ({
+        "tp": 8
+    }, 8, False),
+    ({
+        "tp": 16,
+        "multi_node": True,
+        "unify_to_tp": 8
+    }, 8, False),
+    ({
+        "tp": 16,
+        "multi_node": True
+    }, 16, True),
+    ({
+        "tp": 8,
+        "expand_to_ep": 16
+    }, 16, True),
+])
+def test_serve_command_uses_ray_beyond_one_node(tmp_path, kwargs, serve_world, ray):
+    layout = OutputLayout.create(tmp_path, "Org/My-Model", "g3")
+    argv = shlex.split(orchestrator.serve_command(args(tmp_path, **kwargs), layout, serve_world))
+    assert argv[argv.index("--tensor-parallel-size") + 1] == str(serve_world)
+    flag = "--distributed-executor-backend"
+    assert (argv[argv.index(flag) + 1] if flag in argv else None) == ("ray" if ray else None)
 
 
 def test_user_config_dump_stats_path(tmp_path, monkeypatch):
