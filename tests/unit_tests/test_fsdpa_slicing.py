@@ -1062,6 +1062,36 @@ def _build_causal_mask(valid_shape, pad_shape, device='hpu', dtype=torch.bfloat1
     return attn_bias
 
 
+def _fp32_reference_attention(q, k, v, attn_mask, rows_per_block=1024):
+    """Unsliced fp32 attention on CPU, the ground truth for the sliced HPU paths.
+
+    A single FusedSDPA call is not a safe reference: on Gaudi 3 it returns wrong rows
+    for some shapes, e.g. q_len 1152 with kv_len 9472. Query rows are independent, so
+    they are processed in blocks to bound the size of the logits.
+
+    Args:
+        q: ``(bs, heads, q_len, head_dim)``.
+        k, v: ``(bs, kv_heads, kv_len, head_dim)``; query head ``h`` uses kv head
+            ``h // (heads // kv_heads)``, like FusedSDPA's GQA reshape.
+        attn_mask: additive bias broadcastable to ``(bs, heads, q_len, kv_len)``.
+        rows_per_block: query rows per block.
+
+    Returns:
+        fp32 CPU tensor of shape ``(bs, heads, q_len, head_dim)``.
+    """
+    q, k, v, attn_mask = (x.detach().to('cpu', torch.float32) for x in (q, k, v, attn_mask))
+    rep = q.shape[1] // k.shape[1]
+    k = k.repeat_interleave(rep, dim=1)
+    v = v.repeat_interleave(rep, dim=1)
+    scale = 1.0 / math.sqrt(q.shape[-1])
+    out = torch.empty_like(q)
+    for start in range(0, q.shape[-2], rows_per_block):
+        end = min(start + rows_per_block, q.shape[-2])
+        logits = torch.matmul(q[..., start:end, :], k.transpose(-1, -2)) * scale + attn_mask[..., start:end, :]
+        out[..., start:end, :] = torch.matmul(torch.softmax(logits, dim=-1), v)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Subprocess helper for lazy-mode accuracy tests
 # ---------------------------------------------------------------------------
@@ -1085,7 +1115,7 @@ sliced_out = TestFsdpaSlicingAccuracy{dtype}._run_sliced(
     graph_breaks={graph_breaks}, mode='{mode}')
 
 cos_sim = torch.nn.functional.cosine_similarity(
-    ref_out.flatten().float(), sliced_out.flatten().float(), dim=0).item()
+    ref_out.flatten().float(), sliced_out.flatten().float().cpu(), dim=0).item()
 print(json.dumps({{'cos_sim': cos_sim}}))
 """
 
@@ -1122,34 +1152,16 @@ def _run_accuracy_subprocess(dtype, q_len, ctx_len, chunk_size, graph_breaks, mo
 
 @requires_hpu
 class TestFsdpaSlicingAccuracyBF16:
-    """Compare BF16 FusedSDPA output with slicing enabled vs disabled on HPU.
+    """Compare BF16 SlicedFusedSDPA output on HPU with an unsliced fp32 attention.
 
-    Reference uses FusedSDPA.apply with is_causal=False and the full mask
-    (equivalent to BucketSDPA_bf16_origin in the profile script).
-    Sliced uses SlicedFusedSDPA which chunks the
-    is_causal=True+mask operation.
+    Sliced uses SlicedFusedSDPA which chunks the is_causal=True+mask operation.
+    Reference is ``_fp32_reference_attention`` with the full mask.
     """
 
     @staticmethod
     def _run_reference(q, k, v, attn_mask):
-        """Non-sliced reference: single FusedSDPA call with full mask."""
-        from habana_frameworks.torch.hpex.kernels import FusedSDPA
-        with torch.inference_mode():
-            output = FusedSDPA.apply(
-                q,
-                k,
-                v,
-                attn_mask,
-                0.0,  # dropout_p
-                False,  # is_causal (mask encodes causality)
-                None,  # scale
-                'fast',  # softmax_mode
-                True,  # recompute_mode
-                None,  # valid_sequence_lengths
-                'right',  # padding_side
-            )
-        torch.hpu.synchronize()
-        return output
+        """Unsliced fp32 CPU reference with the full mask."""
+        return _fp32_reference_attention(q, k, v, attn_mask)
 
     @staticmethod
     def _run_sliced(q, k, v, attn_mask, slice_thld, chunk_size, q_pad, ctx_pad, graph_breaks=False, mode='eager'):
@@ -1211,7 +1223,7 @@ class TestFsdpaSlicingAccuracyBF16:
                                           mode=mode)
 
             cos_sim = torch.nn.functional.cosine_similarity(ref_out.flatten().float(),
-                                                            sliced_out.flatten().float(),
+                                                            sliced_out.flatten().float().cpu(),
                                                             dim=0).item()
 
         assert cos_sim > 0.999, f"BF16 cosine similarity too low: {cos_sim}"
@@ -1245,42 +1257,25 @@ class TestFsdpaSlicingAccuracyBF16:
 
         assert not torch.isnan(sliced_out).any()
         cos_sim = torch.nn.functional.cosine_similarity(ref_out[..., :q_len, :].flatten().float(),
-                                                        sliced_out[..., :q_len, :].flatten().float(),
+                                                        sliced_out[..., :q_len, :].flatten().float().cpu(),
                                                         dim=0).item()
         assert cos_sim > 0.999, f"BF16 cosine similarity too low: {cos_sim}"
 
 
 @requires_hpu
 class TestFsdpaSlicingAccuracyFP8:
-    """Compare FP8 FusedSDPA sliced output against BF16 ground truth on HPU.
+    """Compare FP8 FusedSDPA sliced output on HPU with an unsliced fp32 attention.
 
-    Reference uses BF16 FusedSDPA.apply (ground truth) because the FP8
-    single-call kernel itself quantises its output to FP8, introducing
-    significant noise at attention-output magnitudes.  The sliced path
-    dequantises each chunk output to BF16/FP32 before merging, so it is
-    actually closer to the BF16 truth than a single FP8 call.
+    Reference is ``_fp32_reference_attention`` on the BF16 inputs, not a single
+    FP8 call: that kernel quantises its output to FP8, introducing significant
+    noise at attention-output magnitudes. The sliced path dequantises each chunk
+    output to BF16/FP32 before merging.
     """
 
     @staticmethod
     def _run_reference(q, k, v, attn_mask):
-        """BF16 ground-truth reference: single FusedSDPA call with full mask."""
-        from habana_frameworks.torch.hpex.kernels import FusedSDPA
-        with torch.inference_mode():
-            output = FusedSDPA.apply(
-                q,
-                k,
-                v,
-                attn_mask,
-                0.0,  # dropout_p
-                False,  # is_causal (mask encodes causality)
-                None,  # scale
-                'fast',  # softmax_mode
-                True,  # recompute_mode
-                None,  # valid_sequence_lengths
-                'right',  # padding_side
-            )
-        torch.hpu.synchronize()
-        return output
+        """Unsliced fp32 CPU reference on the BF16 inputs with the full mask."""
+        return _fp32_reference_attention(q, k, v, attn_mask)
 
     @staticmethod
     def _run_sliced(q, k, v, attn_mask, slice_thld, chunk_size, q_pad, ctx_pad, graph_breaks=False, mode='eager'):
@@ -1359,7 +1354,7 @@ class TestFsdpaSlicingAccuracyFP8:
                                           mode=mode)
 
             cos_sim = torch.nn.functional.cosine_similarity(ref_out.flatten().float(),
-                                                            sliced_out.flatten().float(),
+                                                            sliced_out.flatten().float().cpu(),
                                                             dim=0).item()
 
         assert cos_sim > 0.99, f"FP8 cosine similarity too low: {cos_sim}"
@@ -1390,7 +1385,7 @@ class TestFsdpaSlicingAccuracyFP8:
 
         assert not torch.isnan(sliced_out).any()
         cos_sim = torch.nn.functional.cosine_similarity(ref_out[..., :q_len, :].flatten().float(),
-                                                        sliced_out[..., :q_len, :].flatten().float(),
+                                                        sliced_out[..., :q_len, :].flatten().float().cpu(),
                                                         dim=0).item()
         assert cos_sim > 0.99, f"FP8 cosine similarity too low: {cos_sim}"
 
