@@ -3,10 +3,12 @@
 
 import pytest
 import torch
+import vllm.plugins
 
 from vllm.model_executor.layers import linear
 from vllm.model_executor.layers.linear import (ColumnParallelLinear, MergedColumnParallelLinear, QKVParallelLinear,
                                                ReplicatedLinear, RowParallelLinear)
+from vllm_gaudi import patches
 from vllm_gaudi.patches import _hpu_apply_unflattened, _patch_linear_apply_flattened
 
 INPUT_SIZE = 256
@@ -15,10 +17,28 @@ OUTPUT_SIZE = 128
 needs_apply_flattened = pytest.mark.skipif(not hasattr(linear, "apply_flattened"),
                                            reason="vLLM without apply_flattened (vllm-project/vllm#66547)")
 
+UPSTREAM_APPLY_FLATTENED = getattr(linear, "apply_flattened", None)
+
+
+def _modules_with_apply_flattened():
+    modules = [linear]
+    try:
+        from vllm.lora.layers import base_linear
+    except ImportError:
+        pass
+    else:
+        modules.append(base_linear)
+    return [m for m in modules if hasattr(m, "apply_flattened")]
+
 
 @pytest.fixture(autouse=True)
-def patched():
-    _patch_linear_apply_flattened()
+def patched(monkeypatch):
+    # The patch stays installed for the whole process, so restore upstream first: every test then checks
+    # that the plugin hook installs it.
+    for module in _modules_with_apply_flattened():
+        monkeypatch.setattr(module, "apply_flattened", UPSTREAM_APPLY_FLATTENED)
+    patches.apply()
+    vllm.plugins.load_general_plugins()
 
 
 def _replicated():
