@@ -103,10 +103,16 @@ Currently:
 
 * ``apply_flattened`` in ``vllm.model_executor.layers.linear`` and
   ``vllm.lora.layers.base_linear`` — upstream PR #66547 views ``[batch, seq,
-  hidden]`` activations as 2D before every linear ``quant_method.apply``.  The
-  HPU model runner passes 3D activations, and the 2D view costs ~6.5% output
-  throughput on llama3.3-70B TP4 bf16.  We call ``apply`` on the activation as
-  passed, as before that PR.
+  hidden]`` activations as 2D before every linear ``quant_method.apply`` and
+  views the output back to 3D.  In ``RowParallelLinear`` that 3D output is a
+  view of the 2D GEMM result, and ``HpuCommunicator.all_reduce`` reduces it in
+  place.  In lazy mode an in-place collective on a view is materialized and
+  written back to its base around every all-reduce, so TP>1 decode is slower
+  (~6.5% output throughput on llama3.3-70B TP4 bf16); single-card and
+  torch.compile runs are not affected.  We call ``apply`` on the activation as
+  passed, as before that PR.  Remove this once in-place collectives on views
+  are as fast as on plain tensors in lazy mode on Gaudi, or once upstream lets
+  a platform opt out of the 2D view; re-measure TP4 decode throughput first.
 """
 
 import functools
