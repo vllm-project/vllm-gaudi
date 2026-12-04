@@ -115,6 +115,7 @@ from vllm.lora.request import LoRARequest
 from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
 from vllm.model_executor.models import supports_lora, supports_multimodal
 from vllm_gaudi.extension.ops import LoraMask as LoraMask
+from vllm_gaudi.extension.ops import finalize_int4_moe_fp8_weight_scale
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiKVConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import NixlConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import OffloadingConnectorMetadata
@@ -6523,6 +6524,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             # this they would stay there (no stray-tensor sweep on this path).
             _rebind_wna16_moe_expert_weights(self.model)
             htcore.mark_step()
+        # W4A8 int4 MoE, model mode: one FP8 weight scale for all layers, chosen once every
+        # layer is loaded and on the device, before any graph compiles.
+        finalize_int4_moe_fp8_weight_scale(self.model)
 
         apply_model_specific_patches(self)
         try:
@@ -6574,6 +6578,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 # As for the target: WNA16 per-expert views must follow the
                 # moved Parameters (e.g. the MoE of a w4a16 MTP head).
                 _rebind_wna16_moe_expert_weights(self.drafter.model)
+                finalize_int4_moe_fp8_weight_scale(self.drafter.model)
                 torch.hpu.synchronize()
                 with HabanaMemoryProfiler() as m:  # noqa: SIM117
                     self.drafter.model = _maybe_wrap_in_hpu_graph(self.drafter.model, vllm_config=self.vllm_config)
