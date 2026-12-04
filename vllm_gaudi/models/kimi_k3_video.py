@@ -11,7 +11,8 @@ How a ``video_url`` request flows through the patched model:
    ``<|kimi_video_placeholder|>`` into the prompt (``get_placeholder_str``). ``_K3_MEDIA_IO_DEFAULTS`` gets the loader
    defaults (fps / frame cap) of ``kimi_k3_video_utils``. The K3 processor matches placeholders on token ids only, and
    the placeholder is ordinary text, so it is tokenized on its own: ``encode_k3_text_prompt_with_video`` for text
-   prompts (completions, dummy inputs).
+   prompts (completions, dummy inputs), the ``image_prompts`` hook of the checkpoint chat encoder for chat video parts
+   (``_patch_renderer_chat``).
 2. ``KimiK3VideoProcessor`` samples the frames at ``min(sample_fps, source fps)``, cuts them into chunks of
    ``temporal_merge_kernel_size`` (4) frames and runs the checkpoint image processor on ``video_chunk`` media, which
    gives one ``[t, h, w]`` grid per chunk. The placeholder is replaced by one timestamped media block per chunk.
@@ -48,9 +49,12 @@ from vllm_gaudi.models.kimi_k3_video_utils import (
     K3_VIDEO_PLACEHOLDER,
     build_video_prompt,
     chunk_patch_offsets,
+    conversation_has_video,
     encode_with_placeholders,
+    media_prompts_in_order,
     plan_video_chunks,
     rank_row_counts,
+    replace_video_parts,
     split_chunks_across_ranks,
 )
 
@@ -424,6 +428,48 @@ def _patch_model_class(model_cls, amd_model) -> None:
     model_cls.embed_multimodal = embed_multimodal
 
 
+def _patch_renderer_chat(k3_renderer) -> None:
+    """Chat video parts through the ``image_prompts`` hook of the checkpoint's K3 chat encoder.
+
+    The encoder renders a ``{"type": "video"}`` part as text (``part["text"]``, which it lacks), and a placeholder put
+    in a text part would be joined with the neighbouring text and merge with it. Instead every video part becomes an
+    image part, whose prompt the encoder takes from ``image_prompts`` and tokenizes on its own; the list follows the
+    encoder's walk order and gives the video placeholder for the video parts. Conversations without video parts take
+    the unchanged path. ``KimiK3Renderer.__init__`` binds ``_apply_chat_template`` for the async path, so this must
+    run before the renderer is built.
+    """
+    import dataclasses
+    import functools
+    import uuid
+
+    renderer_cls = k3_renderer.KimiK3Renderer
+    orig_apply = renderer_cls._apply_chat_template
+    if getattr(orig_apply, _INSTALLED_FLAG, False):
+        return
+
+    @functools.wraps(orig_apply)
+    def _apply_chat_template(self, conversation, params):
+        if not conversation_has_video(conversation):
+            return orig_apply(self, conversation, params)
+        image_placeholder = self.model_config.hf_config.image_placeholder
+        # Unique per request, so that text of the request cannot pass for a video part.
+        marker = f"<|hpu_k3_video_{uuid.uuid4().hex}|>"
+        kwargs = params.get_apply_chat_template_kwargs()
+        k3_renderer._apply_k3_thinking_kwargs(kwargs, self._thinking_efforts)  # thinking decides the reasoning walk
+        kwargs.pop("image_prompts", None)
+        kwargs.pop("tools", None)  # rendered as plain text, consumes no prompt
+        kwargs["tokenize"] = False
+        probe = replace_video_parts(conversation, dict(type="text", text=marker))
+        rendered = self.get_tokenizer().apply_chat_template(probe, **kwargs)
+        chat_kwargs = dict(params.chat_template_kwargs)
+        chat_kwargs["image_prompts"] = media_prompts_in_order(rendered, image_placeholder, marker)
+        params = dataclasses.replace(params, chat_template_kwargs=chat_kwargs)
+        return orig_apply(self, replace_video_parts(conversation, {"type": "image"}), params)
+
+    setattr(_apply_chat_template, _INSTALLED_FLAG, True)
+    renderer_cls._apply_chat_template = _apply_chat_template
+
+
 def install_kimi_k3_video() -> None:
     """Add the ``video`` modality to ``vllm.models.kimi_k3.amd.model.KimiK3ForConditionalGeneration`` (K3 only).
 
@@ -448,6 +494,7 @@ def install_kimi_k3_video() -> None:
     })
     # Completions with media: KimiK3Renderer._tokenize_prompt looks the function up by name at call time.
     k3_renderer.encode_k3_text_prompt = encode_k3_text_prompt_with_video
+    _patch_renderer_chat(k3_renderer)
     setattr(model_cls, _INSTALLED_FLAG, True)
 
 

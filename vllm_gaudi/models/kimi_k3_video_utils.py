@@ -17,6 +17,7 @@ Only the ``<|media_pad|>`` positions carry vision embeddings.
 
 import re
 from collections.abc import Callable, Sequence
+from typing import Any
 
 # Modality placeholder the chat parser inserts for a ``video_url`` content part. Like the image one it is ordinary text
 # (not a special token), so it must be tokenized on its own (``encode_with_placeholders``); the processor replaces it
@@ -148,6 +149,45 @@ def encode_with_placeholders(
         elif piece:
             token_ids += encode(piece, add_special_tokens)
     return token_ids
+
+
+def _content_parts(message: Any) -> list[Any] | None:
+    content = message.get("content") if isinstance(message, dict) else None
+    return content if isinstance(content, list) else None
+
+
+def conversation_has_video(conversation: Sequence[Any]) -> bool:
+    """Whether a parsed chat conversation (``content_format="openai"``) has a ``{"type": "video"}`` content part."""
+    return any(
+        isinstance(part, dict) and part.get("type") == "video" for message in conversation
+        for part in (_content_parts(message) or ()))
+
+
+def replace_video_parts(conversation: Sequence[Any], part: dict[str, Any]) -> list[Any]:
+    """Copy of the conversation with every video content part replaced by a copy of ``part``; nothing is mutated."""
+    out = []
+    for message in conversation:
+        parts = _content_parts(message)
+        if parts is not None and any(isinstance(p, dict) and p.get("type") == "video" for p in parts):
+            message = dict(message)
+            message["content"] = [dict(part) if isinstance(p, dict) and p.get("type") == "video" else p for p in parts]
+        out.append(message)
+    return out
+
+
+def media_prompts_in_order(rendered: str, image_placeholder: str, video_marker: str) -> list[str]:
+    """The ``image_prompts`` of the K3 chat encoder for a conversation whose video parts became ``video_marker`` text.
+
+    ``rendered`` is that conversation rendered as text by the encoder without ``image_prompts``: image parts and image
+    placeholders in the text show as ``image_placeholder``, video parts as the marker, in the encoder's own walk order
+    (tool results re-sorted, reasoning, tool call arguments). Each becomes its placeholder, which the encoder then
+    emits as a token run of its own.
+    """
+    pattern = re.compile(f"{re.escape(video_marker)}|{re.escape(image_placeholder)}")
+    return [
+        K3_VIDEO_PLACEHOLDER if match.group(0) == video_marker else image_placeholder
+        for match in pattern.finditer(rendered)
+    ]
 
 
 def split_chunks_across_ranks(num_chunks: int, world_size: int) -> list[tuple[int, int]]:

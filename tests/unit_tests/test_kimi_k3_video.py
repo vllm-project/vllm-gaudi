@@ -228,6 +228,23 @@ def test_placeholder_encoding_keeps_the_special_token_flag_for_text_only(utils):
     assert utils.encode_with_placeholders(encode, "", (VIDEO_PH, )) == []
 
 
+def test_chat_video_parts_are_found_and_replaced_on_a_copy(utils):
+    video_msg = {"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "video", "uuid": "u"}]}
+    conversation = [{"role": "system", "content": "sys"}, video_msg]
+    assert utils.conversation_has_video(conversation)
+    assert not utils.conversation_has_video([{"role": "user", "content": [{"type": "image"}]}, {"role": "user"}])
+    out = utils.replace_video_parts(conversation, {"type": "image"})
+    assert out[1]["content"] == [{"type": "text", "text": "a"}, {"type": "image"}]
+    assert out[0] is conversation[0]
+    assert video_msg["content"][1] == {"type": "video", "uuid": "u"}
+
+
+def test_media_prompts_follow_the_rendered_order(utils):
+    rendered = f"x{IMAGE_PH}<|m|> y<|m|>{IMAGE_PH}"
+    assert utils.media_prompts_in_order(rendered, IMAGE_PH, "<|m|>") == [IMAGE_PH, VIDEO_PH, VIDEO_PH, IMAGE_PH]
+    assert utils.media_prompts_in_order("no media", IMAGE_PH, "<|m|>") == []
+
+
 # --------------------------------------------------------------- vllm stubs
 
 
@@ -406,7 +423,16 @@ def video(monkeypatch, utils):
         def __init__(self, modality, target, replacement):
             self.modality, self.target, self.replacement = modality, target, replacement
 
-    renderer = stub("vllm.renderers.kimi_k3", _K3_MEDIA_IO_DEFAULTS={"image": {"image_mode": None}})
+    class KimiK3Renderer:
+
+        def _apply_chat_template(self, conversation, params):
+            return "chat"
+
+    renderer = stub("vllm.renderers.kimi_k3",
+                    _K3_MEDIA_IO_DEFAULTS={"image": {
+                        "image_mode": None
+                    }},
+                    KimiK3Renderer=KimiK3Renderer)
     amd_model = stub(
         "vllm.models.kimi_k3.amd.model",
         KimiK3ForConditionalGeneration=K3Model,
@@ -471,6 +497,10 @@ def test_install_touches_only_the_k3_model(video):
     assert video.renderer._K3_MEDIA_IO_DEFAULTS["video"] == {"num_frames": 256, "fps": 8.0}
     assert video.renderer._K3_MEDIA_IO_DEFAULTS["image"] == {"image_mode": None}
     assert video.renderer.encode_k3_text_prompt is video.mod.encode_k3_text_prompt_with_video
+    chat = video.renderer.KimiK3Renderer._apply_chat_template
+    assert getattr(chat, "_hpu_kimi_k3_video", False)
+    # Without a video part the hooked chat template is the original one.
+    assert chat(video.renderer.KimiK3Renderer(), [{"role": "user", "content": "hi"}], None) == "chat"
 
 
 def _frame_cap_config(video_options):
