@@ -257,6 +257,14 @@ _run_qwen2_5_vl_compile_warmup_test() {
     echo "✅ Test Qwen2.5-VL-7B with full restricted warmup and torch.compile passed."
 }
 
+# Multimodal-support with qwen2.5-vl: video warmup at an explicit shape, then a real video of that shape
+_run_qwen2_5_vl_video_warmup_test() {
+    echo "➡️ Testing Qwen2.5-VL-7B with video warmup..."
+    VLLM_SKIP_WARMUP=false VLLM_CONTIGUOUS_PA=False \
+    python -u "${VLLM_GAUDI_PREFIX}/tests/models/language/generation/generation_mm.py" --model-card-path "${VLLM_GAUDI_PREFIX}/tests/full_tests/model_cards/qwen2.5-vl-7b-video-warmup.yaml"
+    echo "✅ Test Qwen2.5-VL-7B with video warmup passed."
+}
+
 # Multimodal-support with qwen3-vl
 _run_qwen3_vl_load_generate_test() {
     echo "➡️ Testing Qwen3-VL-32B..."
@@ -696,13 +704,15 @@ run_load_generate_c_parallel() {
         _run_basic_load_generate_test 1
 }
 
-# Load and generate: w4a16 (1 card), TP=2 (2 cards), DeepSeek-V2 INC dynamic TP=2 (2 cards), PP=2 (2 cards)
+# Load and generate: w4a16 (1 card), TP=2 (2 cards), DeepSeek-V2 INC dynamic TP=2 (2 cards), PP=2 (2 cards),
+# Qwen2.5-VL video warmup (1 card): 8 cards
 run_load_generate_tp_parallel() {
     _run_parallel_on_card_slices load_generate_tp \
         _run_compressed_w4a16_channelwise_load_generate_test 1 \
         _run_tp2_load_generate_test 2 \
         _run_deepseek_v2_inc_dynamic_tp2_load_generate_test 2 \
-        _run_pp2_generate_test 2
+        _run_pp2_generate_test 2 \
+        _run_qwen2_5_vl_video_warmup_test 1
 }
 
 # GSM8K on DeepSeek-V2-Lite (1 card), Qwen3-30B-A3B (TP=2), granite and granite async (1 card each)
@@ -899,6 +909,7 @@ launch_all_tests() {
     _run_llama3_70b_inc_dynamic_quant_load_generate_test
     _run_qwen2_5_vl_load_generate_test
     _run_qwen2_5_vl_compile_warmup_test
+    _run_qwen2_5_vl_video_warmup_test
     _run_qwen3_vl_load_generate_test
     _run_mistral3_load_generate_test
     _run_gsm8k_granite_test
