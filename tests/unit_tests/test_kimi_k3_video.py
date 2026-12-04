@@ -720,6 +720,19 @@ def test_missing_fps_is_logged_as_a_warning(video, caplog):
     assert not caplog.records
 
 
+def test_settings_log_says_whether_video_is_on(video, caplog):
+    with caplog.at_level(logging.INFO, logger="vllm"):
+        video.mod.log_video_settings()
+    assert [r.levelno for r in caplog.records] == [logging.WARNING]
+    assert "the video patch is not installed" in caplog.text
+    caplog.clear()
+    video.mod.install_kimi_k3_video()
+    with caplog.at_level(logging.INFO, logger="vllm"):
+        video.mod.log_video_settings()
+    assert [r.levelno for r in caplog.records] == [logging.INFO]
+    assert "video input enabled (loader fps=8.0, max frames=256" in caplog.text
+
+
 def test_embed_returns_one_tensor_per_video(video):
     video.mod.install_kimi_k3_video()
     grid = torch.tensor([[4, 36, 62]] * 5 + [[4, 36, 62]] * 3)
