@@ -1062,7 +1062,7 @@ def _build_causal_mask(valid_shape, pad_shape, device='hpu', dtype=torch.bfloat1
     return attn_bias
 
 
-def _fp32_reference_attention(q, k, v, attn_mask, rows_per_block=1024):
+def _fp32_reference_attention(q, k, v, attn_mask, rows_per_block=256):
     """Unsliced fp32 attention on CPU, the ground truth for the sliced HPU paths.
 
     A single FusedSDPA call is not a safe reference: on Gaudi 3 it returns wrong rows
@@ -1073,12 +1073,15 @@ def _fp32_reference_attention(q, k, v, attn_mask, rows_per_block=1024):
         q: ``(bs, heads, q_len, head_dim)``.
         k, v: ``(bs, kv_heads, kv_len, head_dim)``; query head ``h`` uses kv head
             ``h // (heads // kv_heads)``, like FusedSDPA's GQA reshape.
-        attn_mask: additive bias broadcastable to ``(bs, heads, q_len, kv_len)``.
+        attn_mask: additive bias of shape ``(bs, 1, q_len, kv_len)``.
         rows_per_block: query rows per block.
 
     Returns:
         fp32 CPU tensor of shape ``(bs, heads, q_len, head_dim)``.
     """
+    assert q.shape[1] % k.shape[1] == 0, f'heads {q.shape[1]} not divisible by kv_heads {k.shape[1]}'
+    q_kv_lens = (q.shape[-2], k.shape[-2])
+    assert attn_mask.shape[-2:] == q_kv_lens, f'mask {tuple(attn_mask.shape)} is not (.., q_len, kv_len)'
     q, k, v, attn_mask = (x.detach().to('cpu', torch.float32) for x in (q, k, v, attn_mask))
     rep = q.shape[1] // k.shape[1]
     k = k.repeat_interleave(rep, dim=1)
