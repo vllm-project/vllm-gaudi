@@ -288,6 +288,33 @@ shutdown_inc_called = False
 _MM_WARMUP_GRAPH_WARN_THRESHOLD = 25
 
 
+def _raw_mm_processor_inputs(processor, modality, count, mm_items):
+    """ProcessorInputs for raw warmup items, mirroring upstream get_dummy_inputs."""
+    from vllm.multimodal.processing.inputs import ProcessorInputs
+
+    dummy_builder = processor.dummy_inputs
+    dummy_text = dummy_builder.get_dummy_text({modality: count})
+    mm_data_items = processor.info.parse_mm_data({modality: mm_items}, validate=False)
+
+    # Upstream vllm#53093 removed the text components (str prompt +
+    # tokenization_kwargs) from ProcessorInputs; the prompt is now a
+    # pre-tokenized list[int] and tokenization happens in the caller.
+    # Mirror get_dummy_processor_inputs' tokenization exactly.
+    tokenizer = processor.info.ctx.tokenizer
+    if tokenizer is None:
+        dummy_prompt: list[int] = []
+    else:
+        dummy_prompt = tokenizer.encode(
+            dummy_text,
+            **processor.info.default_tok_params.get_encode_kwargs(),
+        )
+
+    return ProcessorInputs(
+        prompt=dummy_prompt,
+        mm_data_items=mm_data_items,
+    )
+
+
 @contextlib.contextmanager
 def _override_platform_device_type(device_type: str):
     """Temporarily override current_platform.device_type to match load device.
@@ -7554,8 +7581,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         width: int | None = None,
         height: int | None = None,
         num_frames: int | None = None,
+        cap_video: bool = False,
     ):
-        """Helper to get dummy multimodal inputs with custom options."""
+        """Helper to get dummy multimodal inputs with custom options.
+
+        A video with width, height and num_frames set is built at exactly that shape unless cap_video is True, which
+        keeps the upstream builder capping each axis to the model's maximum.
+        """
 
         # Modalities whose items are single still images at a raw WxH and can
         # therefore be warmed through the raw-image path below. 'image' is the
@@ -7599,6 +7631,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 # resize (smart_resize / navit_resize / ...) pick the exact
                 # same grid as real traffic, guaranteeing a warmup cache hit.
                 processor_inputs = self._build_raw_image_processor_inputs(processor, modality, count, width, height)
+            elif modality == 'video' and num_frames is not None and not cap_video:
+                # Upstream get_dummy_inputs caps width, height and num_frames independently against the model's
+                # largest size and max_model_len, so the warmed grid can differ from a real video of this shape.
+                processor_inputs = self._build_raw_video_processor_inputs(processor, count, width, height, num_frames)
             else:
                 # vllm#57967 moved get_dummy_processor_inputs from the dummy builder onto the processor.
                 processor_inputs = processor.get_dummy_inputs(
@@ -7636,7 +7672,6 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         construction.
         """
         from PIL import Image
-        from vllm.multimodal.processing.inputs import ProcessorInputs
 
         images = [Image.new("RGB", (width, height), color=255)] * count
 
@@ -7646,28 +7681,19 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # raw WxH still flows through the model's own resize (navit_resize) and
         # the warmed grid matches real serving traffic.
         mm_items = ([{"type": "image", "image": img} for img in images] if modality == 'vision_chunk' else images)
+        return _raw_mm_processor_inputs(processor, modality, count, mm_items)
 
-        dummy_builder = processor.dummy_inputs
-        dummy_text = dummy_builder.get_dummy_text({modality: count})
-        mm_data_items = processor.info.parse_mm_data({modality: mm_items}, validate=False)
+    def _build_raw_video_processor_inputs(self, processor, count, width, height, num_frames):
+        """Build ProcessorInputs from dummy videos of exactly num_frames frames at WxH.
 
-        # Upstream vllm#53093 removed the text components (str prompt +
-        # tokenization_kwargs) from ProcessorInputs; the prompt is now a
-        # pre-tokenized list[int] and tokenization happens in the caller.
-        # Mirror get_dummy_processor_inputs' tokenization exactly.
-        tokenizer = processor.info.ctx.tokenizer
-        if tokenizer is None:
-            dummy_prompt: list[int] = []
-        else:
-            dummy_prompt = tokenizer.encode(
-                dummy_text,
-                **processor.info.default_tok_params.get_encode_kwargs(),
-            )
-
-        return ProcessorInputs(
-            prompt=dummy_prompt,
-            mm_data_items=mm_data_items,
-        )
+        Uses the model's own dummy-video builder (which may attach sampling metadata) without overrides, so no axis
+        is capped and the model's resize picks the same grid as a real video of this shape.
+        """
+        videos = processor.dummy_inputs._get_dummy_videos(width=width,
+                                                          height=height,
+                                                          num_frames=num_frames,
+                                                          num_videos=count)
+        return _raw_mm_processor_inputs(processor, 'video', count, videos)
 
     def _get_mm_warmup_processor(self):
         if self._mm_warmup_processor is None:
@@ -7682,6 +7708,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         width: int,
         height: int,
         count_override: int | None = None,
+        cap_video: bool = False,
     ) -> BatchedTensorInputs:
         """Dummy data for profiling and precompiling multimodal models."""
         assert self.mm_budget is not None
@@ -7711,6 +7738,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             width=width,
             height=height,
             num_frames=num_frames,
+            cap_video=cap_video,
         )
 
         dummy_mm_item = dummy_mm_inputs["mm_kwargs"][modality][0]
@@ -7883,12 +7911,16 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         "VLLM_MULTIMODAL_RESOLUTIONS multiply this and can make "
                         "warmup slow and memory-heavy; declare only the counts "
                         "your traffic actually sends.", _MM_WARMUP_GRAPH_WARN_THRESHOLD, modality)
+                # Guessed shapes are per-frame image buckets: at num_frames they can exceed the largest bucket and
+                # max_model_len, so they keep the upstream capped video. Explicit resolutions are warmed exactly.
+                cap_video = candidates[idx] not in explicit_set
                 for count in counts_to_warm:
                     batched_dummy_mm_inputs = self._get_mm_dummy_batch(modality,
                                                                        image_args=image_args,
                                                                        width=width,
                                                                        height=height,
-                                                                       count_override=count)
+                                                                       count_override=count,
+                                                                       cap_video=cap_video)
                     dummy_encoder_outputs = \
                         self.model.embed_multimodal(
                         **batched_dummy_mm_inputs)

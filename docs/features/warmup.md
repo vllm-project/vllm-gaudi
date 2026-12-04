@@ -189,6 +189,8 @@ INFO 07-27 23:22:27 hpu_model_runner.py:5098] [Warmup][Graph/Multimodal(vision_c
 INFO 07-27 23:22:27 hpu_model_runner.py:5098] [Warmup][Graph/Multimodal(vision_chunk)][3/3] batch_size:1 seq_len:0 resolution:768X1024 free_mem:15.26 GiB
 ```
 
+Videos are warmed at an exact shape too. When the `video` entry of `--limit-mm-per-prompt` sets `num_frames` (e.g. `--limit-mm-per-prompt '{"video": {"count": 1, "width": 864, "height": 480, "num_frames": 8}}'`), each explicit resolution is warmed with a solid-color video of exactly that width, height and frame count, built by the model's own dummy-video builder, so the warmed grid matches a real video of that shape. Without `num_frames`, and for the shapes guessed from the patch-count buckets, the video comes from the upstream dummy builder, which caps each axis at the model's largest size and the frames that fit in `max_model_len`.
+
 !!! note
     `VLLM_MULTIMODAL_RESOLUTIONS` only takes effect for native-resolution (non-batch-based) vision towers. Batch-based towers ignore it and warm up the standard batch-size buckets instead.
 
