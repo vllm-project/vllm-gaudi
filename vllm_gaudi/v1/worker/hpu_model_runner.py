@@ -119,6 +119,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiKV
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import NixlConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import OffloadingConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBase
+from vllm.distributed.kv_transfer.kv_connector.utils import get_transferred_mrope_position_delta
 from vllm.v1.core.sched.output import GrammarOutput
 from vllm_gaudi.attention.backends.hpu_attn import HPUAttentionImpl
 
@@ -1627,6 +1628,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # Mult-modal-related.
         self.mm_registry = MULTIMODAL_REGISTRY
         self.uses_mrope = model_config.uses_mrope
+        # P/D: a KV producer reports the M-RoPE position delta of each new request in its step's
+        # KVConnectorOutput, so a decode instance without the multimodal inputs can place its tokens.
+        kv_transfer_config = vllm_config.kv_transfer_config
+        self._reports_mrope_position_deltas = (self.uses_mrope and kv_transfer_config is not None
+                                               and kv_transfer_config.is_kv_producer)
+        self._mrope_position_deltas: dict[str, int] = {}
 
         # Upstream PR #57913 moved this probe off MultiModalRegistry onto ModelConfig.
         self.supports_mm_inputs = model_config.supports_multimodal_inputs
@@ -1931,6 +1938,46 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         stale embeddings computed with old weights are not reused.
         """
         self.encoder_cache.clear()
+
+    def get_encoder_cache_bytes(self) -> int:
+        """Return the device bytes to keep free of KV cache for the multimodal encoder cache.
+
+        Upstream reserves this in its profiling run, sized by the scheduler's encoder cache budget at the model's
+        multimodal embedding width, under the same conditions as here. The HPU profiling run executes no encoder,
+        so the size is computed instead.
+
+        Returns:
+            The bytes; 0 when this stage runs no encoder.
+        """
+        # Only the first pipeline stage runs the encoder.
+        if not self.supports_mm_inputs or not get_pp_group().is_first_rank:
+            return 0
+        mm_config = self.model_config.multimodal_config
+        if mm_config is None or mm_config.skip_mm_profiling:
+            return 0
+        from vllm.multimodal.encoder_budget import MultiModalBudget
+        budget = MultiModalBudget(self.vllm_config, self.mm_registry, enable_cache=False)
+        # Embedding-only inputs (every modality limit 0) skip the encoder.
+        if budget.get_encoder_budget() <= 0 or not budget.mm_max_toks_per_item:
+            return 0
+        width = self._encoder_output_width()
+        # The budget counts embeddings, but HPU caches the scattered placeholder tensor (mm_position.length rows)
+        # when is_embed is set, so the cache can take more than this.
+        num_bytes = budget.encoder_cache_size * width * get_dtype_size(self.model_config.dtype)
+        logger.info("Reserving %s of the KV cache memory for the multimodal encoder cache (%d tokens, width %d, %s)",
+                    format_bytes(num_bytes), budget.encoder_cache_size, width, self.model_config.dtype)
+        return num_bytes
+
+    def _encoder_output_width(self) -> int:
+        """Width of one encoder output row, as the encoder cache holds it."""
+        model = self.get_model()
+        # Without regional compilation the adapter is wrapped by torch.compile, which get_model() returns as is.
+        model = getattr(model, "_orig_mod", model)
+        if isinstance(model, HpuModelAdapter):
+            model = model.model
+        # Deepstack towers (Qwen3-VL and similar) return their multiscale features next to the main embedding.
+        width = getattr(model, "visual_dim", 0) + getattr(model, "multiscale_dim", 0)
+        return width or self.model_config.get_inputs_embeds_size()
 
     def _make_buffer(self, *size: Union[int, torch.SymInt], dtype: torch.dtype, numpy: bool = True) -> CpuGpuBuffer:
         return CpuGpuBuffer(*size, dtype=dtype, device=self.device, pin_memory=self.pin_memory, with_numpy=numpy)
@@ -2591,6 +2638,29 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         return layer_configs
 
+    def _apply_transferred_mrope_position_delta(self, req_state: CachedRequestState) -> None:
+        """On a P/D decode instance, apply the M-RoPE delta the prefill instance reported for a prompt whose
+        multimodal inputs never reached this instance (for example one started with --language-model-only)."""
+        if any(f.modality != "prompt_embeds" for f in req_state.mm_features):
+            return
+        delta = get_transferred_mrope_position_delta(self.vllm_config, req_state.sampling_params)
+        if delta is None:
+            return
+        # Past the last media item the positions advance by one per token from index + delta. Tokens before it
+        # arrive as KV and are never read; clamp so none is negative.
+        assert req_state.mrope_positions is not None
+        req_state.mrope_positions = (req_state.mrope_positions + delta).clamp_(min=0)
+        req_state.mrope_position_delta = delta
+
+    def _take_mrope_position_deltas(self) -> dict[str, int] | None:
+        """The M-RoPE deltas recorded since the last KVConnectorOutput, for the next one.
+
+        Called by every KVConnectorOutput the runner builds: the async and sync outputs of sample_tokens and
+        _non_last_pp_rank_output.
+        """
+        deltas, self._mrope_position_deltas = self._mrope_position_deltas, {}
+        return deltas or None
+
     def _update_states(self, scheduler_output: "SchedulerOutput") -> bool:
         """Update the cached states and the persistent batch with the scheduler
         output.
@@ -2745,6 +2815,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         self.requests[req_id].prompt_token_ids,
                         self.requests[req_id].mm_features
                 )
+                self._apply_transferred_mrope_position_delta(self.requests[req_id])
+                delta = self.requests[req_id].mrope_position_delta
+                if self._reports_mrope_position_deltas and delta is not None:
+                    self._mrope_position_deltas[req_id] = int(delta)
 
             req_ids_to_add.append(req_id)
         # Update the states of the running/resumed requests.
@@ -5486,7 +5560,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             if not has_kv_transfer_group() or warmup_mode:
                 # Return empty ModelRunnerOuptut if there's no work to do.
                 return EMPTY_MODEL_RUNNER_OUTPUT
-            # For D case, wait until kv finish load here
+            # For D case, wait until kv finish load here. Recorded M-RoPE deltas wait for the next forward output:
+            # they come from new requests, and a step that adds one always schedules tokens.
             return self.kv_connector.no_forward(scheduler_output)
 
         if self.is_pooling_model:
@@ -6230,6 +6305,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     finished_sending=finished_sending,
                     finished_recving=finished_recving,
                     invalid_block_ids=invalid_block_ids,
+                    mrope_position_deltas=self._take_mrope_position_deltas(),
                 ),
                 num_drafted_tokens_per_req=num_drafts_per_req,
                 num_verified_tokens_per_req=num_drafts_per_req)
@@ -6265,6 +6341,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 finished_sending=finished_sending,
                 finished_recving=finished_recving,
                 invalid_block_ids=invalid_block_ids,
+                mrope_position_deltas=self._take_mrope_position_deltas(),
             ),
             num_drafted_tokens_per_req=num_drafts_per_req,
             num_verified_tokens_per_req=num_drafts_per_req)
@@ -6291,7 +6368,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         return ModelRunnerOutput.with_kv_conn_output_only(
             KVConnectorOutput(finished_sending=finished_sending,
                               finished_recving=finished_recving,
-                              invalid_block_ids=invalid_block_ids))
+                              invalid_block_ids=invalid_block_ids,
+                              mrope_position_deltas=self._take_mrope_position_deltas()))
 
     @staticmethod
     def _spec_decode_draft_counts(scheduled_spec_decode_tokens: Mapping[str, list[int]], req_ids: list[str],
