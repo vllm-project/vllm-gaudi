@@ -659,7 +659,7 @@ def kda_decode_step(mixed_qkv: torch.Tensor, raw_g: torch.Tensor, raw_beta: torc
     if conv_bias is not None:
         conv_out = conv_out + conv_bias.float()
     conv_out = torch.nn.functional.silu(conv_out)
-    conv_rows = torch.cat([state_c[:, 1:], new_x.unsqueeze(1)], dim=1)  # [B, W-1, C]
+    conv_rows = torch.cat([state_c[:, 1:], new_x.unsqueeze(1)], dim=1) if width > 1 else state_c  # [B, W-1, C]
     if _conv_is_dim_first(conv_cache, channels, width - 1):
         conv_rows = conv_rows.transpose(-1, -2)
     conv_rows = conv_rows.to(dtype=conv_cache.dtype).contiguous()
