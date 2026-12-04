@@ -1075,6 +1075,24 @@ def _init_mamba_split_weights(model):
             module._init_split_weights()
 
 
+# Per-grid caches that vision towers fill with device tensors: Qwen2.5-VL get_rope_by_thw caches rotary cos/sin
+# sliced from the device table. Qwen3-VL's _rot_pos_ids_cache is built on the host and stays valid.
+_VISION_GRID_CACHES = ("_rope_by_thw_cache", )
+
+
+def _clear_vision_grid_caches(model: torch.nn.Module) -> None:
+    """Empty the per-grid caches that a multimodal warmup filled in PT_COMPILE_ONLY_MODE.
+
+    That mode compiles recipes without executing them, so the cached tensors stay uninitialized, and a request whose
+    grid was warmed would reuse them.
+    """
+    for module in model.modules():
+        for name in _VISION_GRID_CACHES:
+            cache = getattr(module, name, None)
+            if cache is not None:
+                cache.clear()
+
+
 def apply_model_specific_patches(model_runner):
     """The function applies model-specific monkey patches."""
     maybe_set_chunked_attention_layers(model_runner)
@@ -7882,6 +7900,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         self.graphed_buckets.add(candidates[idx])
                     batch_size = candidates[idx] if is_batch_based else count
                     self.log_warmup_multimodal(phase, idx, len(candidates), batch_size, 0, width, height)
+
+        if bc.get_pt_compile_only_mode():
+            _clear_vision_grid_caches(self.get_model())
 
     @staticmethod
     def _validation_prompt_buckets(prompt_buckets, all_buckets: bool) -> list:
