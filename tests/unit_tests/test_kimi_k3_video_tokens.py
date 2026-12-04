@@ -1,0 +1,152 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Kimi-K3 video placeholders at token level, with the real vLLM K3 processor and renderer and a real tokenizer.
+
+The K3 processor matches placeholders on token ids only. The video placeholder is ordinary text, so it must be
+encoded on its own; encoded with its neighbours it merges with a preceding space, a following newline or a second
+placeholder. The Kimi-K2.6 tokenizer has the same ``tiktoken.model`` (same sha256) and pre-tokenizer as Kimi-K3, and
+the placeholders are not special tokens in either, so it is used here. Skipped when it is not available offline.
+"""
+import numpy as np
+import pytest
+from PIL import Image
+
+TOKENIZER_ID = "moonshotai/Kimi-K2.6"
+VIDEO_PH, IMAGE_PH = "<|kimi_video_placeholder|>", "<|kimi_image_placeholder|>"
+# Ids of the video placeholder encoded alone with the Kimi-K3 tiktoken.model.
+VIDEO_PH_IDS = [27, 91, 74, 30223, 37336, 114136, 91, 29]
+PROMPTS = {
+    "after a space": f"Describe this video {VIDEO_PH}",
+    "before a newline": f"{VIDEO_PH}\nWhat happens?",
+    "two adjacent": f"Compare {VIDEO_PH}{VIDEO_PH}",
+    "image and video": f"A {VIDEO_PH} B {IMAGE_PH}\n{VIDEO_PH}",
+}
+IMAGE_TOKENS = 3  # pads per image and per video chunk returned by the stub token calculator
+CHUNK_TOKENS = 2
+K3_MEDIA_PROC_CFG = {"temporal_merge_kernel_size": 4, "sample_fps": 8.0}
+
+
+@pytest.fixture(scope="module")
+def tokenizer():
+    pytest.importorskip("tiktoken")
+    from transformers import AutoTokenizer
+    try:
+        return AutoTokenizer.from_pretrained(TOKENIZER_ID, trust_remote_code=True, local_files_only=True)
+    except (OSError, ValueError) as e:
+        pytest.skip(f"{TOKENIZER_ID} tokenizer is not available offline: {e}")
+
+
+def _count(ids, sub):
+    return sum(ids[i:i + len(sub)] == sub for i in range(len(ids) - len(sub) + 1))
+
+
+def test_video_placeholder_ids_are_the_k3_ones(tokenizer):
+    assert tokenizer.encode(VIDEO_PH, add_special_tokens=False) == VIDEO_PH_IDS
+
+
+@pytest.mark.parametrize("name", PROMPTS)
+def test_upstream_encoder_loses_the_video_placeholder(tokenizer, name):
+    # Negative control: vLLM's encoder keeps only the image placeholder apart.
+    from vllm.transformers_utils.processors.kimi_k3 import encode_k3_text_prompt
+    text = PROMPTS[name]
+    ids = encode_k3_text_prompt(tokenizer, text, IMAGE_PH, add_special_tokens=False)
+    assert _count(ids, VIDEO_PH_IDS) < text.count(VIDEO_PH)
+
+
+@pytest.mark.parametrize("name", PROMPTS)
+def test_every_video_placeholder_is_found(tokenizer, name):
+    from vllm_gaudi.models.kimi_k3_video import encode_k3_text_prompt_with_video
+    text = PROMPTS[name]
+    ids = encode_k3_text_prompt_with_video(tokenizer, text, IMAGE_PH, add_special_tokens=False)
+    assert _count(ids, VIDEO_PH_IDS) == text.count(VIDEO_PH)
+    assert _count(ids, tokenizer.encode(IMAGE_PH, add_special_tokens=False)) == text.count(IMAGE_PH)
+    assert tokenizer.decode(ids) == text
+
+
+def _fake_renderer(tokenizer):
+    from types import SimpleNamespace
+    return SimpleNamespace(
+        get_tokenizer=lambda: tokenizer,
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(image_placeholder=IMAGE_PH)),
+        _build_tokens_prompt=lambda token_ids, prompt: token_ids,
+    )
+
+
+@pytest.mark.parametrize("hooked", [False, True])
+def test_completions_tokenize_through_the_module_level_encoder(tokenizer, monkeypatch, hooked):
+    """KimiK3Renderer._tokenize_prompt looks encode_k3_text_prompt up in its module at call time, so the install
+    can rebind it there; without the hook (negative control) the placeholder after a space is lost."""
+    import vllm.renderers.kimi_k3 as k3_renderer
+    from vllm.renderers.params import TokenizeParams
+    from vllm_gaudi.models.kimi_k3_video import encode_k3_text_prompt_with_video
+    if hooked:
+        monkeypatch.setattr(k3_renderer, "encode_k3_text_prompt", encode_k3_text_prompt_with_video)
+    prompt = {"prompt": PROMPTS["after a space"], "multi_modal_data": {"video": ["video"]}}
+    ids = k3_renderer.KimiK3Renderer._tokenize_prompt(_fake_renderer(tokenizer), prompt,
+                                                      TokenizeParams(max_total_tokens=None, add_special_tokens=False))
+    assert _count(ids, VIDEO_PH_IDS) == (1 if hooked else 0)
+
+
+class _Info:
+    """The parts of KimiK3ProcessingInfo the prompt updates use; a fixed token count per image and video chunk."""
+
+    def __init__(self, tokenizer):
+        from types import SimpleNamespace
+        self._tokenizer = tokenizer
+        self.media_token = "<|media_pad|>"
+        self.media_token_id = tokenizer.convert_tokens_to_ids(self.media_token)
+        self.image_processor = SimpleNamespace(media_proc_cfg=K3_MEDIA_PROC_CFG)
+
+    def get_tokenizer(self):
+        return self._tokenizer
+
+    def get_hf_config(self):
+        from types import SimpleNamespace
+        return SimpleNamespace(image_placeholder=IMAGE_PH)
+
+    def media_tokens_calculator(self, media):
+        return IMAGE_TOKENS if media["type"] == "image" else CHUNK_TOKENS
+
+
+def _video(num_frames):
+    frames = np.zeros((num_frames, 28, 28, 3), dtype=np.uint8)
+    return frames, {"total_num_frames": num_frames, "fps": 2.0, "frames_indices": list(range(num_frames))}
+
+
+def _apply(tokenizer, encode_upstream=False):
+    from vllm.models.kimi_k3.common.mm_preprocess import KimiK3MultiModalProcessor
+    from vllm.multimodal.parse import ImageProcessorItems, MultiModalDataItems, VideoProcessorItems
+    from vllm_gaudi.models.kimi_k3_video import _make_classes
+
+    processor_cls = _make_classes()[2]
+    proc = object.__new__(processor_cls)
+    proc.info = _Info(tokenizer)
+    # Video 0: 4 frames = 1 chunk; video 1: 8 frames = 2 chunks; listed image first, prompt has video first.
+    mm_items = MultiModalDataItems({
+        "image": ImageProcessorItems([Image.new("RGB", (28, 28))]),
+        "video": VideoProcessorItems([_video(4), _video(8)]),
+    })
+    updates = proc._bind_and_group_updates(proc._get_prompt_updates(mm_items, {}, None), mm_items.get_all_counts())
+    text = PROMPTS["image and video"]
+    encode = KimiK3MultiModalProcessor._encode_text_prompt if encode_upstream else processor_cls._encode_text_prompt
+    return proc._apply_prompt_updates(encode(proc, text), updates)
+
+
+def test_interleaved_image_and_video_map_in_prompt_order(tokenizer):
+    ids, placeholders = _apply(tokenizer)
+    (image, ) = placeholders["image"]
+    videos = placeholders["video"]
+    assert [v.item_idx for v in videos] == [0, 1]
+    assert videos[0].start_idx < image.start_idx < videos[1].start_idx
+    assert [int(v.is_embed.sum()) for v in videos] == [CHUNK_TOKENS, 2 * CHUNK_TOKENS]
+    assert int(image.is_embed.sum()) == IMAGE_TOKENS
+    for info in (*videos, image):
+        assert ids[info.start_idx:info.start_idx + info.length] == info.tokens
+    assert tokenizer.decode(videos[1].tokens).count("<|media_begin|>video<|media_content|>") == 2
+    assert tokenizer.decode(image.tokens).startswith("<|media_begin|>image 28x28<|media_content|>")
+
+
+def test_interleaved_prompt_fails_with_the_upstream_encoder(tokenizer):
+    # Negative control: the upstream encoder loses the first video placeholder and there is no text fallback.
+    from vllm.exceptions import PromptUpdateMismatchError
+    with pytest.raises(PromptUpdateMismatchError, match=r"mm_items\['video'\]"):
+        _apply(tokenizer, encode_upstream=True)

@@ -6,6 +6,7 @@ Runs without vllm: the vllm classes the video module builds on are replaced by s
 import importlib.util
 import logging
 import math
+import re
 import sys
 import types
 from collections.abc import Mapping
@@ -97,6 +98,18 @@ def utils(monkeypatch):
     return mod
 
 
+class _MergingTokenizer:
+    """Stub tokenizer that, like the K3 tiktoken pre-tokenizer, glues a punctuation run to a preceding space and a
+    following newline: a placeholder after a space, before a newline or next to another one does not keep its ids."""
+
+    def encode(self, text, add_special_tokens=False):
+        return re.findall(r" ?[^\s\w]+\n*|\w+|\s+", text)
+
+
+def _count(ids, sub):
+    return sum(ids[i:i + len(sub)] == sub for i in range(len(ids) - len(sub) + 1))
+
+
 # ---------------------------------------------------------------- pure helpers
 
 
@@ -169,6 +182,50 @@ def test_prompt_pad_count_for_the_ibm_shape(utils):
     prompt = utils.build_video_prompt(starts, [IBM_CHUNK_TOKENS] * len(chunks), "<|media_pad|>")
     assert prompt.count("<|media_pad|>") == IBM_VISION_TOKENS
     assert prompt.count("<|media_begin|>video<|media_content|>") == 5
+
+
+VIDEO_PH, IMAGE_PH = "<|kimi_video_placeholder|>", "<|kimi_image_placeholder|>"
+PLACEHOLDER_PROMPTS = {
+    "after a space": f"Describe {VIDEO_PH}",
+    "before a newline": f"{VIDEO_PH}\nWhat happens?",
+    "two adjacent": VIDEO_PH * 2,
+    "image and video": f"A {VIDEO_PH} B {IMAGE_PH}\n{VIDEO_PH}",
+}
+
+
+def _encode(tokenizer):
+    return lambda text, special: tokenizer.encode(text, add_special_tokens=special)
+
+
+@pytest.mark.parametrize("name", PLACEHOLDER_PROMPTS)
+def test_stub_tokenizer_merges_the_placeholder(name):
+    # Negative control of the next test: encoded with its neighbours, the placeholder ids are lost.
+    tok = _MergingTokenizer()
+    text = PLACEHOLDER_PROMPTS[name]
+    assert _count(tok.encode(text), tok.encode(VIDEO_PH)) < text.count(VIDEO_PH)
+
+
+@pytest.mark.parametrize("name", PLACEHOLDER_PROMPTS)
+def test_placeholders_are_encoded_on_their_own(utils, name):
+    tok = _MergingTokenizer()
+    text = PLACEHOLDER_PROMPTS[name]
+    ids = utils.encode_with_placeholders(_encode(tok), text, (IMAGE_PH, VIDEO_PH))
+    assert _count(ids, tok.encode(VIDEO_PH)) == text.count(VIDEO_PH)
+    assert _count(ids, tok.encode(IMAGE_PH)) == text.count(IMAGE_PH)
+    assert "".join(ids) == text
+
+
+def test_placeholder_encoding_keeps_the_special_token_flag_for_text_only(utils):
+    calls = []
+
+    def encode(text, special):
+        calls.append((text, special))
+        return [text]
+
+    ids = utils.encode_with_placeholders(encode, f"a{VIDEO_PH}{VIDEO_PH}", (VIDEO_PH, ), True)
+    assert ids == ["a", VIDEO_PH, VIDEO_PH]
+    assert calls == [("a", True), (VIDEO_PH, False)]  # placeholder ids are encoded once
+    assert utils.encode_with_placeholders(encode, "", (VIDEO_PH, )) == []
 
 
 # --------------------------------------------------------------- vllm stubs
@@ -413,6 +470,7 @@ def test_install_touches_only_the_k3_model(video):
     assert video.K3Model.get_placeholder_str("image", 0) == "<|kimi_image_placeholder|>"
     assert video.renderer._K3_MEDIA_IO_DEFAULTS["video"] == {"num_frames": 256, "fps": 8.0}
     assert video.renderer._K3_MEDIA_IO_DEFAULTS["image"] == {"image_mode": None}
+    assert video.renderer.encode_k3_text_prompt is video.mod.encode_k3_text_prompt_with_video
 
 
 def _frame_cap_config(video_options):
@@ -739,19 +797,17 @@ def warmup(video, monkeypatch):
     video.mod.install_kimi_k3_video()
     _, processor_cls, info_cls, builder_cls = video.registrations[0]
 
-    class Tokenizer:
-
-        def encode(self, text, add_special_tokens=False):
-            return text.split("|>")[:-1]
-
     class Processor(processor_cls):  # type: ignore[valid-type, misc]
-        # What BaseMultiModalProcessor.get_dummy_inputs does at the pinned vLLM.
+        # What KimiK3MultiModalProcessor.get_dummy_inputs does at the pinned vLLM: the prompt of the base dummy
+        # inputs is re-encoded by _encode_text_prompt.
 
         def __init__(self):
             super().__init__()
+            tokenizer = _MergingTokenizer()
             self.dummy_inputs = builder_cls()
             self.info.parse_mm_data = lambda data, validate=False: data
-            self.info.ctx.tokenizer = Tokenizer()
+            self.info.ctx.tokenizer = tokenizer
+            self.info.get_tokenizer = lambda: tokenizer
             self.info.default_tok_params = types.SimpleNamespace(get_encode_kwargs=lambda: {})
             self.info.get_hf_config = lambda: types.SimpleNamespace(image_placeholder="<|kimi_image_placeholder|>")
             self.calls = []
@@ -760,7 +816,7 @@ def warmup(video, monkeypatch):
             self.calls.append((seq_len, dict(mm_counts), mm_options))
             builder = self.dummy_inputs
             data = builder.get_dummy_mm_data(seq_len, mm_counts, mm_options)
-            prompt = self.info.ctx.tokenizer.encode(builder.get_dummy_text(mm_counts))
+            prompt = self._encode_text_prompt(builder.get_dummy_text(mm_counts))
             return ProcessorInputs(prompt, self.info.parse_mm_data(data))
 
     return types.SimpleNamespace(Processor=Processor, ProcessorInputs=ProcessorInputs)
@@ -777,7 +833,8 @@ def test_video_warmup_goes_through_the_processor(warmup):
     options = {"video": types.SimpleNamespace(count=2, width=864, height=480, num_frames=20)}
     inputs = proc.get_dummy_inputs(seq_len=4096, mm_counts={"video": 2}, mm_options=options)
     assert proc.calls == [(4096, {"video": 2}, options)]
-    assert inputs.prompt == ["<|kimi_video_placeholder"] * 2
+    # Two adjacent placeholders, each encoded on its own (encoded together they merge, see _MergingTokenizer).
+    assert inputs.prompt == _MergingTokenizer().encode(VIDEO_PH) * 2
     frames, metadata = inputs.mm_data_items["video"][0]
     assert len(inputs.mm_data_items["video"]) == 2
     assert frames.shape == (20, 480, 864, 3) and metadata["fps"] == 2.0

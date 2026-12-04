@@ -15,10 +15,12 @@ mean-pools each chunk over time into one picture worth of tokens) and every chun
 Only the ``<|media_pad|>`` positions carry vision embeddings.
 """
 
-from collections.abc import Sequence
+import re
+from collections.abc import Callable, Sequence
 
 # Modality placeholder the chat parser inserts for a ``video_url`` content part. Like the image one it is ordinary text
-# (not a special token); the processor replaces it with the chunk blocks below.
+# (not a special token), so it must be tokenized on its own (``encode_with_placeholders``); the processor replaces it
+# with the chunk blocks below.
 K3_VIDEO_PLACEHOLDER = "<|kimi_video_placeholder|>"
 
 # Kimi-K3 ``media_proc_cfg`` fall-backs, used only when the checkpoint config lacks the key.
@@ -115,6 +117,37 @@ def build_video_prompt(
         raise ValueError("chunk_starts and tokens_per_chunk must have the same length")
     return "".join(f"{format_timestamp(start)}<|media_begin|>video<|media_content|>"
                    f"{media_token * tokens}<|media_end|>" for start, tokens in zip(chunk_starts, tokens_per_chunk))
+
+
+def encode_with_placeholders(
+    encode: Callable[[str, bool], list[int]],
+    text: str,
+    placeholders: Sequence[str],
+    add_special_tokens: bool = True,
+) -> list[int]:
+    """Token ids of ``text`` with every placeholder encoded on its own.
+
+    ``encode(text, add_special_tokens)`` is the tokenizer. The placeholders are ordinary text: encoded together with
+    the surrounding text, their first and last tokens can merge with a preceding space, a following newline or a
+    second placeholder, and the token-level match of the K3 processor then misses them. Same rule as vLLM's
+    ``encode_k3_text_prompt`` (image placeholder only): placeholders without special tokens, the text in between with
+    ``add_special_tokens``, empty text skipped.
+    """
+    if not placeholders:
+        return encode(text, add_special_tokens) if text else []
+    # Longest first, so that a placeholder that contains another one wins.
+    pattern = "|".join(re.escape(p) for p in sorted(set(placeholders), key=len, reverse=True))
+    token_ids: list[int] = []
+    placeholder_ids: dict[str, list[int]] = {}
+    # With a capturing group, the odd pieces are the placeholders.
+    for i, piece in enumerate(re.split(f"({pattern})", text)):
+        if i % 2:
+            if piece not in placeholder_ids:
+                placeholder_ids[piece] = encode(piece, False)
+            token_ids += placeholder_ids[piece]
+        elif piece:
+            token_ids += encode(piece, add_special_tokens)
+    return token_ids
 
 
 def split_chunks_across_ranks(num_chunks: int, world_size: int) -> list[tuple[int, int]]:

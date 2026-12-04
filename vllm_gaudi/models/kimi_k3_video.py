@@ -9,7 +9,9 @@ How a ``video_url`` request flows through the patched model:
 
 1. The chat renderer decodes the video with the vLLM video loader (frames + metadata) and inserts
    ``<|kimi_video_placeholder|>`` into the prompt (``get_placeholder_str``). ``_K3_MEDIA_IO_DEFAULTS`` gets the loader
-   defaults (fps / frame cap) of ``kimi_k3_video_utils``.
+   defaults (fps / frame cap) of ``kimi_k3_video_utils``. The K3 processor matches placeholders on token ids only, and
+   the placeholder is ordinary text, so it is tokenized on its own: ``encode_k3_text_prompt_with_video`` for text
+   prompts (completions, dummy inputs).
 2. ``KimiK3VideoProcessor`` samples the frames at ``min(sample_fps, source fps)``, cuts them into chunks of
    ``temporal_merge_kernel_size`` (4) frames and runs the checkpoint image processor on ``video_chunk`` media, which
    gives one ``[t, h, w]`` grid per chunk. The placeholder is replaced by one timestamped media block per chunk.
@@ -46,6 +48,7 @@ from vllm_gaudi.models.kimi_k3_video_utils import (
     K3_VIDEO_PLACEHOLDER,
     build_video_prompt,
     chunk_patch_offsets,
+    encode_with_placeholders,
     plan_video_chunks,
     rank_row_counts,
     split_chunks_across_ranks,
@@ -71,6 +74,22 @@ def _split_video_item(item: Any) -> tuple[Any, Mapping[str, Any]]:
     if isinstance(item, tuple) and len(item) == 2:
         return item[0], item[1] or {}
     return item, {}
+
+
+def encode_k3_text_prompt_with_video(
+    tokenizer: Any,
+    text: str,
+    image_placeholder: str,
+    *,
+    add_special_tokens: bool = True,
+) -> list[int]:
+    """Replacement for vLLM's ``encode_k3_text_prompt`` that also encodes the video placeholder on its own."""
+    return encode_with_placeholders(
+        lambda piece, special: tokenizer.encode(piece, add_special_tokens=special),
+        text,
+        (image_placeholder, K3_VIDEO_PLACEHOLDER),
+        add_special_tokens,
+    )
 
 
 def video_chunk_plan(frames: Any, metadata: Mapping[str, Any], media_proc_cfg: Mapping[str, Any]):
@@ -153,6 +172,12 @@ def _make_classes():
 
         def _media_proc_cfg(self) -> Mapping[str, Any]:
             return self.info.image_processor.media_proc_cfg
+
+        def _encode_text_prompt(self, text: str) -> list[int]:
+            # Upstream encodes only the image placeholder on its own. Used for string prompts and for the dummy
+            # inputs (profiling, HPU multimodal warmup).
+            return encode_k3_text_prompt_with_video(self.info.get_tokenizer(), text,
+                                                    self.info.get_hf_config().image_placeholder)
 
         def _call_hf_processor(self, hf_data, hf_kwargs):
             hf_data = dict(hf_data)
@@ -402,7 +427,8 @@ def _patch_model_class(model_cls, amd_model) -> None:
 def install_kimi_k3_video() -> None:
     """Add the ``video`` modality to ``vllm.models.kimi_k3.amd.model.KimiK3ForConditionalGeneration`` (K3 only).
 
-    Raises on any problem; ``patches._patch_kimi_k3_arch`` then records the k3_arch patch as failed.
+    Also hooks the K3 renderer of the process. Raises on any problem; ``patches._patch_kimi_k3_arch`` then records the
+    k3_arch patch as failed.
     """
     import vllm.models.kimi_k3.amd.model as amd_model
     import vllm.renderers.kimi_k3 as k3_renderer
@@ -420,6 +446,8 @@ def install_kimi_k3_video() -> None:
         "num_frames": K3_VIDEO_LOADER_MAX_FRAMES,
         "fps": K3_VIDEO_LOADER_FPS,
     })
+    # Completions with media: KimiK3Renderer._tokenize_prompt looks the function up by name at call time.
+    k3_renderer.encode_k3_text_prompt = encode_k3_text_prompt_with_video
     setattr(model_cls, _INSTALLED_FLAG, True)
 
 
