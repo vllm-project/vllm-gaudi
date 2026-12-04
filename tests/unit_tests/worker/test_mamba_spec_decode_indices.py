@@ -158,6 +158,39 @@ def test_spec_decode_warmup_step_fits_max_num_batched_tokens():
     assert sum(scheduled.values()) == 200 * (1 + NUM_SPEC) and len(drafts) == 200
 
 
+def _dummy_lengths(method: str, num_spec: int, blocks_per_request: int) -> list[tuple[int, int]]:
+    """(num_computed_tokens, scheduled tokens) of each request of the warmup's dummy decode step with drafts."""
+    runner = types.SimpleNamespace(max_num_tokens=4096,
+                                   use_contiguous_pa=False,
+                                   attn_block_size=128,
+                                   max_model_len=1024,
+                                   speculative_config=types.SimpleNamespace(num_speculative_tokens=num_spec,
+                                                                            method=method))
+    for name in ("_generate_seq_lengths", "_prepare_dummy_scenario"):
+        setattr(runner, name, types.MethodType(getattr(HPUModelRunner, name), runner))
+    lengths = []
+
+    def add(requests, num_scheduled_tokens, num_computed_tokens, total_tokens, scheduled_tokens, is_prompt, block_id):
+        requests.append(types.SimpleNamespace(req_id=f"r{len(requests)}"))
+        lengths.append((num_computed_tokens, scheduled_tokens))
+
+    runner._add_dummy_request = add
+    runner._execute_dummy_scenario = lambda requests, scheduled, spec_decode_tokens=None: None
+    runner._prepare_dummy_scenario(None, (2, 1, 2 * blocks_per_request * (1 + num_spec)),
+                                   decode_num_tokens=1 + num_spec)
+    return lengths
+
+
+@pytest.mark.parametrize("method", ["ngram", "eagle"])
+def test_spec_decode_warmup_drafts_stay_within_max_model_len(method):
+    """Requests of a decode bucket that covers max_model_len start at its end, and their drafts must still fit:
+    the input batch rejects drafts past max_model_len. Only EAGLE-style drafters reserve that room up front."""
+    for num_computed, num_scheduled in _dummy_lengths(method, 3, blocks_per_request=8):
+        assert num_computed + num_scheduled <= 1024
+    # Requests that fit keep their length, so the step keeps its shape.
+    assert _dummy_lengths("ngram", 3, blocks_per_request=4) == [(511, 4), (511, 4)]
+
+
 def test_spec_decode_warmup_skips_shapes_without_room_for_a_draft():
     """256 requests of 1 + K tokens cannot occur with 256 tokens a step: each request takes at least one."""
     calls = []

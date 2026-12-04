@@ -93,7 +93,8 @@ from vllm_gaudi.v1._vendored.sample.metadata import SamplingMetadata
 from vllm.v1.worker.utils import bind_kv_cache, add_kv_sharing_layers_to_kv_cache_groups
 from vllm.v1.utils import CpuGpuBuffer
 from vllm_gaudi.v1.worker.hpu_input_batch import InputBatch, CachedRequestState, splice_placeholders
-from vllm.distributed.parallel_state import get_pp_group, get_dp_group
+from vllm.distributed.parallel_state import get_pp_group, get_dp_group, get_tp_group
+from vllm.sequence import IntermediateTensors
 from vllm.model_executor.models.interfaces import (supports_eagle3, supports_transcription)
 from vllm.model_executor.models.interfaces_base import (VllmModelForPooling, is_pooling_model, is_text_generation_model)
 from vllm.tasks import GenerationTask, PoolingTask, SupportedTask
@@ -1323,6 +1324,9 @@ class HpuModelAdapter(torch.nn.Module, HpuKVConnectorModelRunnerMixin):
     def compute_logits(self, *args, **kwargs):
         return self.model.compute_logits(*args, **kwargs)
 
+    def make_empty_intermediate_tensors(self, *args, **kwargs):
+        return self.model.make_empty_intermediate_tensors(*args, **kwargs)
+
     # def sample(self, *args, **kwargs):
     #    return self.sampler(*args, **kwargs)
 
@@ -1521,6 +1525,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self.supports_mm_inputs = False
 
         self.sampler = Sampler()
+        # Kept uncompiled when the sampler is compiled, for the calls with logprob_token_ids (see _run_sampling).
+        self.eager_sampler = self.sampler
 
         # NOTE(kzawora) update_env is a hack to work around VLLMKVCache in
         # hpu-extension which selects fetch_from_cache implementation based
@@ -1588,6 +1594,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self._draft_token_req_ids: Optional[list[str]] = None
         # Async scheduling: the drafts the next step's inputs take (see _record_draft_token_ids).
         self._async_spec_draft_token_ids: Optional[torch.Tensor] = None
+        # Async scheduling: this step's batch rows whose sample is discarded (a prefill chunk that does not finish
+        # its prompt), set by _prepare_inputs.
+        self.invalid_req_indices: list[int] = []
         self.input_ids_cpu = torch.zeros(self.max_num_tokens,
                                          dtype=torch.int32,
                                          device="cpu",
@@ -1814,9 +1823,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             is_spec_decode=bool(self.vllm_config.speculative_config),
             logitsprocs=build_logitsprocs(self.vllm_config, self.device, self.pin_memory, self.is_pooling_model,
                                           self.vllm_config.model_config.logits_processors),
+            **self._thinking_budget_args(),
         )
 
         self.use_async_scheduling = self.scheduler_config.async_scheduling
+        # Pipeline parallelism: per-token shape and dtype of each received intermediate tensor, set on first use.
+        self._pp_token_specs: dict[str, tuple[torch.Size, torch.dtype]] | None = None
         self.use_structured_output: bool = False  # Default to false. Set to true when needed during a run
         # Cache token ids on device to avoid h2d copies
         self.input_ids_hpu = torch.zeros(
@@ -2820,17 +2832,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 self.input_batch.num_tokens_no_spec[req_index] = end_token_index
                 # NOTE(woosuk): `num_tokens` here may include spec decode tokens
                 self.input_batch.num_tokens[req_index] = end_token_index
-            # Add spec_token_ids to token_ids_cpu.
-            spec_token_ids = \
-                scheduler_output.scheduled_spec_decode_tokens.get(
-                    req_id, ())
-            if spec_token_ids:
-                num_spec_tokens = len(spec_token_ids)
-                start_index = self.input_batch.num_tokens_no_spec[req_index]
-                end_token_index = start_index + num_spec_tokens
-                self.input_batch.token_ids_cpu[req_index, start_index:end_token_index] = spec_token_ids
-                # NOTE(woosuk): `num_tokens` here may include spec tokens.
-                self.input_batch.num_tokens[req_index] += num_spec_tokens
+            self._write_scheduled_spec_tokens(req_id, req_index, scheduler_output)
 
         # Check if the batch has changed. If not, we can skip copying the
         # sampling metadata from CPU to GPU.
@@ -2842,7 +2844,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         for req_id in req_ids_to_add:
             req_state = self.requests[req_id]
             req_index = removed_req_indices.pop() if removed_req_indices else None
-            self.input_batch.add_request(req_state, req_index)
+            req_index = self.input_batch.add_request(req_state, req_index)
+            # A request re-added after a skipped step can have drafts, and so can a new one with one token left
+            # to compute, which the scheduler pads to 1 + K tokens with -1 drafts.
+            self._write_scheduled_spec_tokens(req_id, req_index, scheduler_output)
 
         # Allocate GDN compact base-slots for newly added requests.
         # Non-prefix-caching mode only: with prefix caching the state rows
@@ -2862,6 +2867,26 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if batch_changed:
             self.input_batch.refresh_sampling_metadata()
         return batch_changed
+
+    def _write_scheduled_spec_tokens(self, req_id: str, req_index: int, scheduler_output: "SchedulerOutput") -> None:
+        """Write the drafts scheduled for verification after the request's last real token.
+
+        The model reads its input ids from this row, and the rejection sampler
+        takes the drafts from them. Under async speculative decoding the ids
+        are the scheduler's -1 placeholders; _scatter_async_spec_input_ids
+        replaces them for requests that ran in the previous step, and a -1 left
+        in place is rejected. Idempotent: num_tokens is set, not incremented.
+        """
+        spec_token_ids = scheduler_output.scheduled_spec_decode_tokens.get(req_id, ())
+        if not spec_token_ids:
+            return
+        start_index = self.input_batch.num_tokens_no_spec[req_index]
+        end_index = start_index + len(spec_token_ids)
+        assert end_index <= self.max_model_len, (f"Request {req_id} has {len(spec_token_ids)} drafts after "
+                                                 f"{start_index} tokens, past max_model_len {self.max_model_len}.")
+        self.input_batch.token_ids_cpu[req_index, start_index:end_index] = spec_token_ids
+        # NOTE(woosuk): `num_tokens` here may include spec tokens.
+        self.input_batch.num_tokens[req_index] = end_index
 
     @staticmethod
     def _check_readded_request_inputs(req_id: str, req_state: CachedRequestState, num_computed_tokens: int) -> None:
@@ -3251,7 +3276,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
     ) -> tuple[torch.Tensor | None, dict[str, Any] | None]:
         inputs_embeds = None
         model_mm_kwargs = None
-        if self.supports_mm_inputs:
+        # Later pipeline stages start from the previous stage's hidden states, not from embeddings.
+        if self.supports_mm_inputs and self.is_first_pp_rank:
             # Run the multimodal encoder if any.
             with self.profiler.record_event('internal', 'prepare_input_encoders'):
                 self._execute_mm_encoder(scheduler_output, req_ids)
@@ -3286,6 +3312,14 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             model_mm_kwargs = self._extract_mm_kwargs(scheduler_output)
 
         return inputs_embeds, model_mm_kwargs
+
+    @property
+    def is_first_pp_rank(self) -> bool:
+        return get_pp_group().is_first_rank
+
+    @property
+    def is_last_pp_rank(self) -> bool:
+        return get_pp_group().is_last_rank
 
     def get_model(self) -> torch.nn.Module:
         if isinstance(self.model, HpuModelAdapter):
@@ -3469,14 +3503,26 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                           batch_changed: bool,
                           request_ids: Union[None, list[str]] = None,
                           pad_to: Optional[int] = None,
-                          logits_reqs=None) -> SamplingMetadata:
+                          logits_reqs=None,
+                          spec_decode: bool = False) -> SamplingMetadata:
         # Create the sampling metadata.
         req_id_output_token_ids_lst = \
             self._generate_req_id_output_token_ids_lst(request_ids, \
                                                        pad_to, logits_reqs)
-        sampling_metadata = self.input_batch.make_selective_sampling_metadata(req_id_output_token_ids_lst,
-                                                                              skip_copy=not batch_changed)
+        sampling_metadata = self.input_batch.make_selective_sampling_metadata(
+            req_id_output_token_ids_lst,
+            skip_copy=not batch_changed,
+            spec_decode=spec_decode,
+            discarded_rows=set(self.invalid_req_indices) if self.use_async_scheduling else ())
         return sampling_metadata
+
+    def _thinking_budget_args(self) -> dict[str, Any]:
+        """InputBatch arguments for thinking_token_budget, the same for every input batch the runner builds."""
+        spec = self.vllm_config.speculative_config
+        return {
+            "reasoning_config": self.vllm_config.reasoning_config,
+            "num_spec_tokens": spec.num_speculative_tokens if spec is not None else 0,
+        }
 
     def get_habana_paged_attn_buffers(self,
                                       block_tables,
@@ -4901,6 +4947,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             use_graphs = False
         if self.model_has_chunked_attention:
             additional_kwargs.update({"model_has_chunked_attention": True})
+        if not self.is_first_pp_rank:
+            additional_kwargs["intermediate_tensors"] = self._pp_recv_intermediate_tensors(token_ids, warmup_mode)
         trimmed_attn_metadata = trim_attn_metadata(attn_metadata)
         if self.is_driver_worker:
             model_event_name = ("model_forward_"
@@ -4919,6 +4967,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                                model_mm_kwargs=model_mm_kwargs,
                                                lora_mask=lora_mask,
                                                **additional_kwargs)
+        if not self.is_last_pp_rank:
+            # The next PP rank continues this forward pass and computes the logits.
+            assert isinstance(hidden_states, IntermediateTensors)
+            if not warmup_mode:
+                # Received by the next rank before its forward pass of the same batch (_pp_recv_intermediate_tensors).
+                get_pp_group().send_tensor_dict(hidden_states.tensors, all_gather_group=get_tp_group())
+            return None, None, None, None
         # NOTE(kzawora): returning hidden_states is required in prompt logprobs
         # scenarios, as they will do logit processing on their own
         if self.use_aux_hidden_state_outputs:
@@ -4938,6 +4993,35 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             logits = self.model.compute_logits(hidden_states)
         return non_flattened_hidden_states, aux_hidden_states, \
             hidden_states, logits
+
+    def _pp_recv_intermediate_tensors(self, token_ids: torch.Tensor, warmup_mode: bool) -> IntermediateTensors:
+        """The previous PP rank's output for this forward pass.
+
+        All ranks build the same batches from the same scheduler output and run their forward passes in the same
+        order, so each forward pass receives what the previous rank sent for it. Warmup and dummy runs do not
+        communicate (each rank runs them on its own, as upstream dummy runs do): they get zeros.
+
+        Both get the token layout the model gives its input ids ([batch, seq] or flattened), whatever layout the
+        previous stage's last layer left them in (HPU DeepSeek-V2 MoE layers flatten hidden_states), so that the
+        shapes at runtime are the warmed-up ones.
+        """
+        if self._pp_token_specs is None:
+            template = self.model.make_empty_intermediate_tensors(batch_size=1,
+                                                                  dtype=self.model_config.dtype,
+                                                                  device=self.device)
+            self._pp_token_specs = {k: (v.shape[1:], v.dtype) for k, v in template.tensors.items()}
+        tokens = (token_ids.numel(), ) if get_config().flatten_input else tuple(token_ids.shape)
+        if warmup_mode:
+            tensors = {
+                k: torch.zeros(*tokens, *shape, dtype=dtype, device=self.device)
+                for k, (shape, dtype) in self._pp_token_specs.items()
+            }
+        else:
+            received = get_pp_group().recv_tensor_dict(all_gather_group=get_tp_group())
+            assert received is not None and received.keys() <= self._pp_token_specs.keys(), \
+                f"unexpected intermediate tensors {sorted(received or ())}, expected {sorted(self._pp_token_specs)}"
+            tensors = {k: v.reshape(*tokens, *self._pp_token_specs[k][0]) for k, v in received.items()}
+        return IntermediateTensors(tensors)
 
     def _get_prompt_logprobs_dict(
         self,
@@ -5075,7 +5159,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         Read from the device: with async scheduling the scheduler output only
         has placeholders for them. The copy syncs the host, so this is for
-        batches with penalties or bad words only.
+        batches with penalties, bad words or a thinking budget only.
         """
         num_draft_tokens = spec_decode_metadata.num_draft_tokens
         drafts = spec_decode_metadata.draft_token_ids.view(len(num_draft_tokens), -1).tolist()
@@ -5125,9 +5209,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if not active_segments:
             return None
 
-        # Determine the number of logprob columns from the first
-        # active segment
-        num_cols = active_segments[0][1].logprob_token_ids.shape[1]
+        # Segments differ in width when logprob_token_ids rows are in some of them only. Each request reads its own
+        # first columns, so narrower rows are padded like the sampler pads: token id 0, logprob -inf.
+        num_cols = max(lp.logprob_token_ids.shape[1] for _, lp in active_segments)
 
         # Pre-allocate output arrays
         combined_token_ids = np.zeros((num_output_rows, num_cols), dtype=np.int64)
@@ -5137,10 +5221,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # Transfer each segment to CPU and scatter into output arrays
         for req_ids, lp_tensors in active_segments:
             lp_lists = lp_tensors.tolists()
+            width = lp_lists.logprob_token_ids.shape[1]
             for i, req_id in enumerate(req_ids):
                 idx = self.input_batch.req_id_to_index[req_id]
-                combined_token_ids[idx] = lp_lists.logprob_token_ids[i]
-                combined_logprobs[idx] = lp_lists.logprobs[i]
+                combined_token_ids[idx, :width] = lp_lists.logprob_token_ids[i]
+                combined_logprobs[idx, :width] = lp_lists.logprobs[i]
+                combined_logprobs[idx, width:] = float("-inf")
                 combined_ranks[idx] = lp_lists.sampled_token_ranks[i]
 
         return LogprobsLists(combined_token_ids, combined_logprobs, combined_ranks)
@@ -5299,7 +5385,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # Async scheduling: repair -1 placeholders before penalties read them.
         self.input_batch.update_async_output_token_ids(self._async_spec_prev_num_slots())
         sampling_metadata = self._prepare_sampling(batch_changed, request_ids, pad_to, logits_requests)
-        sampler_output = self.sampler(logits=logits_device, sampling_metadata=sampling_metadata)
+        # The compiled sampler would recompile for every new number of logprob_token_ids rows in a call.
+        sampler = self.eager_sampler if sampling_metadata.logprob_token_ids else self.sampler
+        sampler_output = sampler(logits=logits_device, sampling_metadata=sampling_metadata)
         htorch.core.mark_step()
         return sampler_output, sampling_metadata
 
@@ -5547,7 +5635,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
     @torch.inference_mode()
     def sample_tokens(self, grammar_output: "GrammarOutput | None") -> ModelRunnerOutput | AsyncModelRunnerOutput:
         if self.scheduler_output is None:
-            # Nothing to do (PP non-final rank case), output isn't used.
+            # execute_model returned early (no scheduled tokens, or a pooling model): nothing to sample.
             return None  # noqa
         scheduler_output = self.scheduler_output
         warmup_mode = self.warmup_mode
@@ -5633,7 +5721,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         num_prefills = len(pd_info.prompt_req_ids)
         num_reqs = num_decodes + num_prefills
         if self.use_async_scheduling:
-            self.invalid_req_indices: list[int] = []
+            self.invalid_req_indices = []
         with self.profiler.record_event('internal', 'prepare_input_tensors'):
             prefill_input_data, decode_input_data = self._prepare_inputs(scheduler_output, num_prefills, num_decodes,
                                                                          warmup_mode)
@@ -5719,6 +5807,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         model_mm_kwargs=model_mm_kwargs,
                         warmup_mode=warmup_mode)
                 htorch.core.mark_step()
+                if not self.is_last_pp_rank:
+                    # The forward pass went on to the next PP rank, which samples.
+                    if self.is_driver_worker and self.profiler.enabled:
+                        self.profiler.end()
+                    continue
                 non_flattened_hidden_states_prefills.append(non_flattened_hidden_states)
                 # Collect prefill hidden states for prompt logprobs.
                 # req_id is a list of request IDs in this prefill batch.
@@ -5819,7 +5912,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 warmup_mode=warmup_mode)
             htorch.core.mark_step()
 
-            if self.use_structured_output and decode_data.spec_decode_metadata is None:
+            if not self.is_last_pp_rank:
+                pass  # The forward pass went on to the next PP rank, which samples.
+            elif self.use_structured_output and decode_data.spec_decode_metadata is None:
                 logits_decode.append(logits_device[:num_decodes])
                 decode_sampled_requests.extend(self.input_batch.req_ids[:num_decodes])
                 structured_decode_req_ids = list(self.input_batch.req_ids[:num_decodes])
@@ -5839,11 +5934,15 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         # token row.
                         htorch.core.mark_step()
                         self.input_batch.update_async_output_token_ids(self._async_spec_prev_num_slots())
-                        sampling_metadata = self._prepare_sampling(batch_changed, pd_info.decode_req_ids,
-                                                                   len(spec_decode_metadata.bonus_logits_indices))
-                        if not sampling_metadata.no_penalties or sampling_metadata.bad_words_token_ids:
+                        sampling_metadata = self._prepare_sampling(batch_changed,
+                                                                   pd_info.decode_req_ids,
+                                                                   len(spec_decode_metadata.bonus_logits_indices),
+                                                                   spec_decode=True)
+                        if (not sampling_metadata.no_penalties or sampling_metadata.bad_words_token_ids
+                                or sampling_metadata.thinking_budget_state_holder is not None):
                             # Penalties and bad words count the drafts before a
-                            # row, and all of them before the bonus token.
+                            # row, and all of them before the bonus token; the
+                            # thinking budget counts them to place the end marker.
                             sampling_metadata = replace(sampling_metadata,
                                                         spec_token_ids=self._spec_token_ids(spec_decode_metadata))
                         if grammar_output is not None:
@@ -5917,6 +6016,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                                                        warmup_mode=warmup_mode)
             htorch.core.mark_step()
 
+        if not self.is_last_pp_rank:
+            return self._non_last_pp_rank_output(scheduler_output, warmup_mode)
+
         if self.use_structured_output and (logits_decode or logits_prompt):
             # Scheduler places cached before prompt: the decode rows (without
             # speculative decoding; with it, decodes were masked and sampled
@@ -5951,6 +6053,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 sampled_token_ids = torch.cat(decode_sampled_token_ids + prefill_sampled_token_ids).view(-1, 1)
             else:
                 sampled_token_ids = torch.empty((0, 1), dtype=torch.int32, device=self.device)
+
+        # Before the previous step's rows are replaced below: they tell which requests verified device drafts.
+        device_draft_req_ids = (self.input_batch.prev_req_id_to_index or {}) if (
+            self.use_async_spec_decode and self._async_spec_draft_token_ids is not None) else {}
+        num_drafts_per_req = self._spec_decode_draft_counts(scheduler_output.scheduled_spec_decode_tokens,
+                                                            self.input_batch.req_ids, num_decodes, device_draft_req_ids)
 
         # Copy some objects so they don't get modified after returning.
         # This is important when using async scheduling.
@@ -6122,7 +6230,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     finished_sending=finished_sending,
                     finished_recving=finished_recving,
                     invalid_block_ids=invalid_block_ids,
-                ))
+                ),
+                num_drafted_tokens_per_req=num_drafts_per_req,
+                num_verified_tokens_per_req=num_drafts_per_req)
             async_output = AsyncHPUModelRunnerOutput(
                 model_runner_output=model_runner_output,
                 sampled_token_ids=sampled_token_ids,
@@ -6155,11 +6265,62 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 finished_sending=finished_sending,
                 finished_recving=finished_recving,
                 invalid_block_ids=invalid_block_ids,
-            ))
+            ),
+            num_drafted_tokens_per_req=num_drafts_per_req,
+            num_verified_tokens_per_req=num_drafts_per_req)
         if has_kv_transfer_group():
             get_kv_transfer_group().clear_connector_metadata()
 
         return model_runner_output
+
+    def _non_last_pp_rank_output(self, scheduler_output: "SchedulerOutput", warmup_mode: bool) -> ModelRunnerOutput:
+        """The step output of a PP rank that is not the last: only its KV connector state.
+
+        The last rank samples. The scheduler sends the sampled token ids back to this rank in the next step's
+        scheduled_cached_reqs.new_token_ids, which _update_states reads.
+        """
+        finished_sending, finished_recving = set[str](), set[str]()
+        invalid_block_ids: set[int] = set()
+        if not warmup_mode:
+            self.maybe_wait_for_kv_save()
+            finished_sending, finished_recving = self.get_finished_kv_transfers(scheduler_output)  # type: ignore
+            # This stage loads the KV cache of its own layers, so its load errors count too.
+            invalid_block_ids = self.get_kv_load_errors()
+        if has_kv_transfer_group():
+            get_kv_transfer_group().clear_connector_metadata()
+        return ModelRunnerOutput.with_kv_conn_output_only(
+            KVConnectorOutput(finished_sending=finished_sending,
+                              finished_recving=finished_recving,
+                              invalid_block_ids=invalid_block_ids))
+
+    @staticmethod
+    def _spec_decode_draft_counts(scheduled_spec_decode_tokens: Mapping[str, list[int]], req_ids: list[str],
+                                  num_decodes: int, device_draft_req_ids: Mapping[str, int]) -> Optional[list[int]]:
+        """Per row of req_ids, the drafts verified with a real id, reported as drafted and verified.
+
+        None in a step without drafts. Only decode rows verify drafts: a
+        prefill row samples after its last real token. A -1 marks a slot with
+        no draft (an empty ngram proposal, an async placeholder) and is always
+        rejected, so it is not counted. Under async speculative decoding the
+        requests in device_draft_req_ids verified the previous step's device
+        drafts in every slot (_scatter_async_spec_input_ids).
+
+        Unlike upstream, drafted is not what the drafter proposed: when the
+        scheduler trims the drafts (token budget, grammar), both counts are the
+        scheduled real drafts, so the acceptance rate is higher than upstream's.
+        """
+        if not scheduled_spec_decode_tokens:
+            return None
+        counts = []
+        for i, req_id in enumerate(req_ids):
+            draft_token_ids = scheduled_spec_decode_tokens.get(req_id, ())
+            if i >= num_decodes:
+                counts.append(0)
+            elif req_id in device_draft_req_ids:
+                counts.append(len(draft_token_ids))
+            else:
+                counts.append(sum(token_id != PLACEHOLDER_TOKEN_ID for token_id in draft_token_ids))
+        return counts
 
     def _uses_mamba2_spec_decode(self) -> bool:
         """Whether decode steps verify draft tokens through Mamba2 layers."""
@@ -7133,6 +7294,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                       (self.max_num_tokens - len(decode_seq_lengths)) // (decode_num_tokens - 1))
             for k, dsl in enumerate(decode_seq_lengths):
                 num_request_tokens = decode_num_tokens if k < num_with_drafts else 1
+                if num_request_tokens > 1:
+                    # The drafts follow the request's tokens and must stay within max_model_len, as a real request's
+                    # do. _generate_seq_lengths leaves room for them only for EAGLE-style drafters.
+                    dsl = min(dsl, self.max_model_len - num_request_tokens)
                 self._add_dummy_request(requests,
                                         scheduled_tokens,
                                         num_computed_tokens=dsl,
@@ -7190,8 +7355,17 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             finished_req_ids=set(req.req_id for req in requests),
             free_encoder_mm_hashes=[],
         )
-        self.execute_model(sched_output, warmup_mode=True)
-        self.sample_tokens(None)
+        try:
+            self.execute_model(sched_output, warmup_mode=True)
+            self.sample_tokens(None)
+        except Exception:
+            # The engine keeps serving after a failed /health_generate probe (HPUWorker.probe_forward), so do not
+            # leave the dummy requests (and their mamba slots) in the runner. Best effort: re-raise the step's error.
+            try:
+                self.execute_model(cleanup, warmup_mode=True)
+            except Exception:
+                logger.warning("Cleanup after a failed dummy step failed", exc_info=True)
+            raise
         self.execute_model(cleanup, warmup_mode=True)
 
     def _generate_profiling(self, prompt_cfg, decode_cfg):
@@ -7317,21 +7491,20 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 # resize (smart_resize / navit_resize / ...) pick the exact
                 # same grid as real traffic, guaranteeing a warmup cache hit.
                 processor_inputs = self._build_raw_image_processor_inputs(processor, modality, count, width, height)
-            elif self.is_kimi_k3:
-                # Kimi-K3 dummy builders have no get_dummy_processor_inputs
+            else:
+                # vllm#57967 moved get_dummy_processor_inputs from the dummy builder onto the processor.
                 processor_inputs = processor.get_dummy_inputs(
                     seq_len=self.model_config_copy.max_model_len,
                     mm_counts={modality: count},
                     mm_options=mm_options,
                 )
-            else:
-                processor_inputs = processor.dummy_inputs.get_dummy_processor_inputs(
-                    seq_len=self.model_config_copy.max_model_len,
-                    mm_counts={modality: count},
-                    mm_options=mm_options,
-                )
             from vllm.multimodal.processing import TimingContext
-            dummy_mm_inputs = processor.apply(processor_inputs, timing_ctx=TimingContext(enabled=False))
+            from vllm.multimodal.processing.context import profiling_media
+
+            # Dummy media, not a request: keep it out of the per-prompt media byte limits (vllm#69098), as
+            # upstream's own get_dummy_mm_inputs does.
+            with profiling_media():
+                dummy_mm_inputs = processor.apply(processor_inputs, timing_ctx=TimingContext(enabled=False))
         else:
             # Fallback to default options. vllm#57674 moved get_dummy_mm_inputs
             # from MultiModalRegistry onto the processor.
@@ -7410,6 +7583,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         else:
             mm_options = self._resolve_mm_limit_options(self.model_config.get_multimodal_config(), modality)
             count = mm_options.count if mm_options and hasattr(mm_options, 'count') else 1
+            if count is None:
+                count = 999  # vllm#69098: an entry without a count (was 999), as get_limit_per_prompt reads it
             if count_override is not None:
                 count = count_override
             batch = count
@@ -7485,7 +7660,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         is_image_warmup = (mm_config is not None and mm_config.limit_per_prompt.get("image") is not None
                            and "image" in self.mm_budget.mm_limits and self.mm_budget.mm_limits['image'] != 0)
-        is_video_warmup = (mm_config is not None and mm_config.limit_per_prompt.get("video") is not None
+        # Video warmup needs an explicit video count. Without one the limit is now the model's default (vllm#69098),
+        # not 999, so check the count itself to keep skipping as before.
+        is_video_warmup = (mm_config is not None
+                           and getattr(mm_config.limit_per_prompt.get("video"), 'count', None) is not None
                            and "video" in self.mm_budget.mm_limits and self.mm_budget.mm_limits['video'] != 999)
         # Get width/height from config if available for warmup_lists
         warmup_lists = []
@@ -7545,6 +7723,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             explicit_set = set(explicit_resolutions)
             mm_options = self._resolve_mm_limit_options(mm_config, modality)
             user_max_count = mm_options.count if mm_options and hasattr(mm_options, 'count') else 1
+            if user_max_count is None:
+                user_max_count = 999  # vllm#69098: an entry without a count (was 999), as get_limit_per_prompt reads it
 
             # Count graphs as we go (one per item count per resolution) and warn
             # once when the running total crosses the threshold. Wide count
@@ -7734,6 +7914,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 block_sizes=[self.block_size],
                 kernel_block_sizes=[self.block_size],
                 logitsprocs=self._build_logitsprocs(self.bucketing_manager.decode_buckets[-1][0]),
+                **self._thinking_budget_args(),
             )
 
         if not self.is_pooling_model:
@@ -7802,7 +7983,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         ("HabanaWorker.determine_num_available_blocks needs "
                          "to be called before warming up the model.")
 
-                    self.warmup_sampler()
+                    if self.is_last_pp_rank:
+                        # Only the last PP rank holds the LM head and samples.
+                        self.warmup_sampler()
                     self.defragmenter.warmup()
                     prompt_buckets = self.bucketing_manager.prompt_buckets
 
@@ -8547,6 +8730,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 logitsprocs=self.input_batch.logitsprocs,
                 is_pooling_model=self.is_pooling_model,
                 max_num_blocks_per_req=max_num_blocks_per_req,
+                **self._thinking_budget_args(),
             )
 
     def get_kv_caches_4D(self, kv_caches) -> dict[str, torch.Tensor]:
@@ -8914,6 +9098,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # positional arg to NgramProposer.propose(). Pass the statically
         # configured count to match the new signature.
         num_speculative_tokens = self.speculative_config.num_speculative_tokens
+        # The drafter keeps max_num_seqs rows of results, but the warmup batch grows to the largest decode bucket,
+        # which can be larger. Its numba kernel does not check bounds, so grow the rows before it writes past them.
+        drafter = self.drafter
+        num_rows = len(sampled_token_ids)
+        if num_rows > drafter.valid_ngram_num_drafts.shape[0]:
+            drafter.valid_ngram_draft = np.zeros((num_rows, drafter.k), dtype=np.int32)
+            drafter.valid_ngram_num_drafts = np.zeros(num_rows, dtype=np.int32)
         draft_token_ids = self.drafter.propose(
             num_speculative_tokens,
             sampled_token_ids,
