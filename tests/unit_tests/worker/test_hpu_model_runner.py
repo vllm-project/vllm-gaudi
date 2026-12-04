@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import numpy as np
 import pytest
 import torch
 from types import SimpleNamespace
@@ -720,6 +721,26 @@ def test_new_request_padded_with_placeholder_drafts_samples_its_last_token(model
     contents, _ = model_runner._extract_prefill_batch_contents(1, 0, [3])
     # Scheduled positions 0, 1, 2 are the last prompt token and the two placeholders.
     assert [c.logits_positions for c in contents if c.req_ids] == [[[0]]]
+
+
+def test_spec_decode_row_crossing_into_next_block_attends_to_it(model_runner, dist_init):
+    """Each verified token of a spec decode step is its own attention row and must see the KV blocks up to its own
+    position. With context 127 and 2 drafts the rows sit at positions 127, 128 and 129: the last two are in the
+    request's second block, which the first row's block table does not contain."""
+    model_runner.use_contiguous_pa = False
+    model_runner._PAD_BLOCK_ID = NUM_BLOCKS
+    model_runner._PAD_SLOT_ID = NUM_BLOCKS * BLOCK_SIZE
+    model_runner.positions_cpu[:3] = torch.tensor([127, 128, 129])
+    model_runner.input_ids_cpu[:3] = torch.tensor([11, 12, 13])
+    block_table = torch.tensor([[5, 9, 0, 0]], dtype=torch.int32)
+
+    data = model_runner._create_decode_input_data(1, [3], np.array([127]), block_table)
+
+    meta = data.attn_metadata
+    blocks, groups, usage = (t.cpu().tolist() for t in (meta.block_list, meta.block_groups, meta.block_usage))
+    rows = [[(b, int(u)) for b, g, u in zip(blocks, groups, usage) if g == row] for row in range(3)]
+    # (block id, tokens used in it) per row: the row's own token is the last one it sees.
+    assert rows == [[(5, 128)], [(5, 128), (9, 1)], [(5, 128), (9, 2)]]
 
 
 def test_update_states_kv_load_failure_drops_discarded_output(model_runner, dist_init, monkeypatch):
