@@ -18,7 +18,9 @@ import torch
 _IMPORT_ERROR: Exception | None = None
 try:
     from vllm_gaudi.attention.backends.hpu_attn import HPUMLAImpl
-except Exception as e:  # no HPU stack in this environment (imports raise before device setup)
+except ModuleNotFoundError as e:
+    if e.name != "habana_frameworks":
+        raise
     HPUMLAImpl = None
     _IMPORT_ERROR = e
 
