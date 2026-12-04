@@ -1024,6 +1024,49 @@ def test_worker_shutdown_releases_runner_host_memory_and_trims_allocator():
     assert worker._loaded_model_ref is None
 
 
+@pytest.mark.parametrize(("tags", "lazy", "connector", "match"), [
+    (("weights", ), False, False, "only the 'kv_cache' tag"),
+    (("kv_cache", "weights"), False, False, "only the 'kv_cache' tag"),
+    (("kv_cache", ), True, False, "torch.compile mode"),
+    (("kv_cache", ), False, True, "KV connector"),
+])
+def test_worker_discard_refuses_what_it_cannot_free(monkeypatch, tags, lazy, connector, match):
+    from vllm_gaudi.v1.worker import hpu_worker as hw
+
+    monkeypatch.setattr(hw.htorch.utils.internal, "is_lazy", lambda: lazy)
+    monkeypatch.setattr(hw, "has_kv_transfer_group", lambda: connector)
+    worker = hw.HPUWorker.__new__(hw.HPUWorker)
+    worker.model_config = SimpleNamespace(enforce_eager=False)
+    worker.kv_cache_sleeping = False
+    kv_caches = [object()]
+    worker.model_runner = SimpleNamespace(kv_caches=kv_caches)
+
+    with pytest.raises(RuntimeError, match=match):
+        worker.discard(tags)
+    assert worker.model_runner.kv_caches is kv_caches
+    assert not worker.kv_cache_sleeping
+
+
+def test_worker_wake_up_after_a_refused_discard_does_nothing(monkeypatch):
+    """The executor marks kv_cache sleeping even when discard() refused it, so the wake-up that clears the tag must
+    not be refused in turn."""
+    from vllm_gaudi.v1.worker import hpu_worker as hw
+
+    monkeypatch.setattr(hw.htorch.utils.internal, "is_lazy", lambda: True)
+    monkeypatch.setattr(hw, "has_kv_transfer_group", lambda: False)
+    worker = hw.HPUWorker.__new__(hw.HPUWorker)
+    worker.model_config = SimpleNamespace(enforce_eager=False)
+    worker.model_sleeping = False
+    worker.kv_cache_sleeping = False
+    worker.model_runner = SimpleNamespace(kv_caches=[object()])
+    with pytest.raises(RuntimeError, match="torch.compile mode"):
+        worker.discard(("kv_cache", ))
+
+    worker.wake_up(["kv_cache"])
+
+    assert not worker.kv_cache_sleeping
+
+
 def test_gaudi_reconfigure_engine_rolls_back_on_load_failure(monkeypatch):
 
     class _FakeNewConfig:
