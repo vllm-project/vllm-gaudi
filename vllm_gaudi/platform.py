@@ -446,9 +446,8 @@ class HpuPlatform(Platform):
         # hook runs, so it is checked as well. The speculative decoding drafters are not wired for pipeline
         # parallelism (with ngram drafts the first stage is not sent the sampled tokens it needs). Ernie 4.5 VL MoE
         # builds its visual token mask in embed_input_ids, which only the first stage runs, so later stages would
-        # route image tokens to the text experts. Sequence-parallel MoE is refused for every model: the HPU
-        # DeepSeek-V2 and Qwen3-Next forwards hand the next stage hidden states chunked over the TP ranks, and no
-        # model has been validated with it on HPU.
+        # route image tokens to the text experts. Sequence-parallel MoE is refused for every model: no model has
+        # been validated with it and pipeline parallelism on HPU.
         if getattr(parallel_config, "pipeline_parallel_size", 1) > 1:
             if getattr(parallel_config, "use_sequence_parallel_moe", False):
                 unsupported.append("sequence-parallel MoE with pipeline parallelism")
