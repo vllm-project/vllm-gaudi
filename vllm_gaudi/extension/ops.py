@@ -1625,6 +1625,34 @@ def rebias_uint4b8_to_int4_(packed: torch.Tensor) -> torch.Tensor:
         return packed.bitwise_xor_(_UINT4B8_TO_INT4_XOR)
 
 
+# The graph compiler reads its boolean variables as on only for these values.
+_GC_ENV_TRUE = ("1", "true", "True")
+
+
+def int4_moe_fp8_weight_scale() -> Optional[float]:
+    """The constant FP8 weight scale w of the W4A8 int4 MoE path, or None when it is not in use.
+
+    With PT_HPU_MOE_INT4_FP8_GEMM=1 the graph compiler dequantizes the int4 experts
+    of mixture_of_experts.int4_fused_weights to FP8 and runs FP8 GEMMs. Setting
+    PT_HPU_MOE_INT4_FP8_WSCALE=<w> as well makes it use one FP8 weight scale w for
+    every expert. It then reads the group scales as already divided by w, so the
+    load has to divide them. Both variables are parsed the way the graph compiler
+    parses them; w <= 0 turns the constant scale off there, and here.
+    """
+    if os.environ.get("PT_HPU_MOE_INT4_FP8_GEMM") not in _GC_ENV_TRUE:
+        return None
+    raw = os.environ.get("PT_HPU_MOE_INT4_FP8_WSCALE")
+    if raw is None:
+        return None
+    w = float(raw)
+    if not w > 0:
+        return None
+    if math.isinf(w) or math.frexp(w)[0] != 0.5:
+        raise ValueError(f"PT_HPU_MOE_INT4_FP8_WSCALE={raw!r} must be a power of two, so that dividing "
+                         "the int4 group scales by it at load time is exact")
+    return w
+
+
 class VllmMixtureOfExpertsOpWNA16(torch.nn.Module):
     """ Mixture of Experts for compressed int4 WNA16
 
