@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
-from vllm import LLM, EngineArgs
+from vllm import LLM, EngineArgs, SamplingParams
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm_gaudi.extension.profiler import HabanaMemoryProfiler
 
@@ -29,6 +29,17 @@ def assert_model_device(model_runner, targert_device):
         params_devices = list(set([p.device for p in model_runner.model.parameters()]))
         assert len(params_devices) == 1
         assert params_devices[0].type == targert_device
+
+
+def step_until_idle(llm):
+    """In process nothing steps the engine between calls, so the requests that finished last stay in the scheduler
+    and the async batch queue. Step it until idle, as the engine process does; the KV cache release needs that."""
+    core = llm.llm_engine.engine_core.engine_core
+    for _ in range(8):
+        if not (core.scheduler.has_requests() or core.batch_queue):
+            return
+        llm.llm_engine.step()
+    raise AssertionError("The engine did not become idle")
 
 
 def main(args):
@@ -66,6 +77,27 @@ def main(args):
 
         outputs = llm.generate(prompts)
         print_outputs(outputs)
+
+    # release_kv_cache_memory frees only the KV cache; the weights stay on the device.
+    greedy = SamplingParams(temperature=0.0, max_tokens=32)
+    expected = [o.outputs[0].text for o in llm.generate(prompts, greedy)]
+    for _ in range(3):
+        if multiproc == "0":
+            step_until_idle(llm)
+        llm.sleep(level=0)
+        with HabanaMemoryProfiler() as m:
+            llm.release_kv_cache_memory()
+        assert m.consumed_device_memory < -60 * 1024 * 1024 * 1024  # check if more than 60GB was freed
+        assert_model_device(model_runner, "hpu")
+
+        with HabanaMemoryProfiler() as m:
+            assert llm.wake_up(tags=["kv_cache"])
+        assert m.consumed_device_memory > 60 * 1024 * 1024 * 1024  # check if more than 60GB was allocated
+        assert_model_device(model_runner, "hpu")
+
+        outputs = llm.generate(prompts, greedy)
+        print_outputs(outputs)
+        assert [o.outputs[0].text for o in outputs] == expected
 
 
 if __name__ == "__main__":
