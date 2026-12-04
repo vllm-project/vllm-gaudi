@@ -1,0 +1,64 @@
+# Nemotron-3-Ultra-550B-A55B-FP8-dynamic, 8x Gaudi3 TP8+EP8 -- PRODUCTION (prefix caching ON or OFF: same buckets)
+# Server: mnbt 4096, max_num_seqs 256, VLLM_GRAPH_RESERVED_MEM 0.35, max-model-len 1048576,
+# chunked prefill on. 188 graphs. Source: bench/watsonx-nemotron3-ultra/nemotron_buckets_golden_ctxladder.txt
+# ctx unit = 128-token kernel blocks. Verify at boot: _PAD_SLOT_ID / _PAD_BLOCK_ID must be 128.
+# mnbt must stay 4096 (the largest prompt bucket's attn-bias transient scales with it).
+# Re-derive the prompt rows if mnbt changes or Nemotron gets #1842-style chunk alignment
+# (chunks would become 2176/4352 tokens). Validated on vllm-gaudi releases/v0.30.0 @ b8c48f6b.
+# Rows look redundant but are load-bearing -- do not prune without re-measuring.
+
+# ===== PROMPT (bs always 1) =====
+(1, 4096, 0)
+(1, [1024, 2048, 3072], 0)
+(1, [1024, 2048], 32)
+(1, [1024, 2048], 64)
+(1, [128, 256], [32, 64])
+# ctx=0 twin of the row above: required, otherwise short fresh prompts recompile
+(1, [128, 256], 0)
+# long-prompt ladder (1M prompt = 255 chunks)
+(1, 4096, [32, 64, 128])
+(1, 4096, range(256, 8193, 256))
+(1, [1024, 2048], 8192)
+# short query at medium ctx: suffix after a prefix-cache hit, last chunk of >8k prompts
+(1, [256, 1024, 2048], [128, 256, 512, 1024, 2048, 4096])
+
+# ===== DECODE (ctx = sum over running seqs) =====
+(1, 1, [8, 16, 24, 32, 40, 48, 56])
+(1, 1, [64, 128, 256, 512, 1024, 2048, 4096, 6144, 8192])
+
+(2, 1, [16, 32, 48, 64, 80, 96, 112])
+(2, 1, [128, 512, 2048, 8192])
+(2, 1, 16384)
+
+(4, 1, [32, 64, 96, 128, 160, 192, 224])
+(4, 1, [256, 1024, 4096, 8192])
+# DO NOT DELETE: sets the decode ctx ceiling; without it ctx 16385..24330 is silently truncated
+(4, 1, 32768)
+
+(8, 1, [64, 128, 192, 256, 320, 384, 448])
+(8, 1, [512, 2048, 8192])
+
+(16, 1, [128, 256, 384, 512, 640, 768, 896])
+(16, 1, [1024, 4096, 8192])
+
+(32, 1, [256, 512, 768, 1024, 1280, 1536, 1792])
+(32, 1, [2048, 8192])
+
+(64, 1, [512, 1024, 1536, 2048, 2176, 2304, 2432, 2560, 2688, 2944, 3200, 3456])
+(64, 1, [4096, 8192])
+
+(128, 1, [1024, 2048, 3072, 4096, 4352, 4608, 4864, 5120, 5376, 5888, 6400, 6912])
+(128, 1, [8192])
+
+(192, 1, [1536, 3072, 4608, 6144, 7680, 9216, 10240])
+(256, 1, [2048, 4096, 6144, 8192, 10240, 11264, 12288])
+
+# few seqs at very long ctx (keep off bs 128+)
+(8, 1, 24576)
+(16, 1, 24576)
+(32, 1, 24576)
+(64, 1, 24576)
+
+# zero-fallback closure for many medium-length requests
+(128, 1, [12288, 16384, 20480])
+(192, 1, [12288, 16384])

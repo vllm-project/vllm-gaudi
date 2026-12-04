@@ -1,0 +1,91 @@
+# Nemotron-3-Ultra-550B-A55B-quantized.w4a16 at --max-num-batched-tokens 5120 -- EXPERIMENT (2026-11-03)
+# = nemotron_buckets_w4a16_candidate.txt with the prompt rows re-derived for mnbt 5120; decode rows unchanged.
+# At mnbt 5120 a prefill chunk is up to ~5000 tokens (the budget minus ~2 tokens per running MTP request,
+# 128-aligned), so fresh prompts up to 5120 need a query-5120 bucket, and the long-prompt ladder moves from
+# query 4096 to 5120 (its chunks no longer fit 4096). Same number of graphs as the candidate file.
+# Boot: BUCKETS=<this file> MNBT=5120 ./serve_golden.sh; bench with ALLOW_BUCKETS=1 (not the checkpoint's file).
+#
+# Nemotron-3-Ultra-550B-A55B-quantized.w4a16, 8x Gaudi3 TP8+EP8 -- CANDIDATE, offline-checked only
+# = the FP8 production file (below, unchanged) + the "int4 pool" decode rows at the end.
+# Why int4 needs more decode rows: the FP8 decode ceilings were sized to the FP8 KV pool
+# (1444 blocks at GRM 0.35 -> max reachable decode ctx 24,327). int4 weights free ~15-30 GiB/card,
+# so at the same GRM 0.35 the pool is 1821 blocks (released bridge, w1->w3 mirror, measured pod 480)
+# or ~2199 (int4 is_gated bridge, projected from pod 62) and decode batches reach ctx 30,668 / 36,975.
+# The rows below are sized for pools up to 2199 blocks. Larger pool (lower GRM, util > 0.90)? Re-run
+#   python3 decode_ceiling_check.py <this file> <Usable num_blocks from the boot log>
+# Prompt rows need no change: same mnbt 4096, same 2176-token page, same 128-token ctx unit.
+# Server: mnbt 4096, max_num_seqs 256, VLLM_GRAPH_RESERVED_MEM 0.35, max-model-len 1048576,
+# chunked prefill on. 188 graphs. Source: bench/watsonx-nemotron3-ultra/nemotron_buckets_golden_ctxladder.txt
+# ctx unit = 128-token kernel blocks. Verify at boot: _PAD_SLOT_ID / _PAD_BLOCK_ID must be 128.
+# mnbt must stay 4096 (the largest prompt bucket's attn-bias transient scales with it).
+# Re-derive the prompt rows if mnbt changes or Nemotron gets #1842-style chunk alignment
+# (chunks would become 2176/4352 tokens). Validated on vllm-gaudi releases/v0.30.0 @ b8c48f6b.
+# Rows look redundant but are load-bearing -- do not prune without re-measuring.
+
+# ===== PROMPT (bs always 1) =====
+(1, [4096, 5120], 0)
+(1, [1024, 2048, 3072], 0)
+(1, [1024, 2048], 32)
+(1, [1024, 2048], 64)
+(1, [128, 256], [32, 64])
+# ctx=0 twin of the row above: required, otherwise short fresh prompts recompile
+(1, [128, 256], 0)
+# long-prompt ladder (1M prompt = 255 chunks)
+(1, 5120, [32, 64, 128])
+(1, 5120, range(256, 8193, 256))
+(1, [1024, 2048], 8192)
+# short query at medium ctx: suffix after a prefix-cache hit, last chunk of >8k prompts
+(1, [256, 1024, 2048], [128, 256, 512, 1024, 2048, 4096])
+
+# ===== DECODE (ctx = sum over running seqs) =====
+(1, 1, [8, 16, 24, 32, 40, 48, 56])
+(1, 1, [64, 128, 256, 512, 1024, 2048, 4096, 6144, 8192])
+
+(2, 1, [16, 32, 48, 64, 80, 96, 112])
+(2, 1, [128, 512, 2048, 8192])
+(2, 1, 16384)
+
+(4, 1, [32, 64, 96, 128, 160, 192, 224])
+(4, 1, [256, 1024, 4096, 8192])
+# DO NOT DELETE: 3-4 seqs at up to 1M each (4 x 8192). The file-wide max decode ctx is in the int4 rows at the end;
+# a batch above that max is looked up AT it but runs unpadded: one compile per distinct block count
+(4, 1, 32768)
+
+(8, 1, [64, 128, 192, 256, 320, 384, 448])
+(8, 1, [512, 2048, 8192])
+
+(16, 1, [128, 256, 384, 512, 640, 768, 896])
+(16, 1, [1024, 4096, 8192])
+
+(32, 1, [256, 512, 768, 1024, 1280, 1536, 1792])
+(32, 1, [2048, 8192])
+
+(64, 1, [512, 1024, 1536, 2048, 2176, 2304, 2432, 2560, 2688, 2944, 3200, 3456])
+(64, 1, [4096, 8192])
+
+(128, 1, [1024, 2048, 3072, 4096, 4352, 4608, 4864, 5120, 5376, 5888, 6400, 6912])
+(128, 1, [8192])
+
+(192, 1, [1536, 3072, 4608, 6144, 7680, 9216, 10240])
+(256, 1, [2048, 4096, 6144, 8192, 10240, 11264, 12288])
+
+# few seqs at very long ctx (keep off bs 128+)
+(8, 1, 24576)
+(16, 1, 24576)
+(32, 1, 24576)
+(64, 1, 24576)
+
+# zero-fallback closure for many medium-length requests
+(128, 1, [12288, 16384, 20480])
+(192, 1, [12288, 16384])
+
+# ===== int4 pool (w4a16 only): per-tier top rungs for a pool of up to 2199 blocks =====
+# tier max ctx at 2199 blocks: bs8 36975, bs16 36720, bs32 36125, bs64 34884, bs128 32538,
+# bs192 28509, bs256 23681. 24576 above stays as the intermediate rung for bs 8..64.
+(8, 1, 37120)
+(16, 1, 37120)
+(32, 1, 37120)
+(64, 1, 37120)
+(128, 1, [26624, 32768])
+(192, 1, [22528, 28672])
+(256, 1, [16384, 20480, 24576])
