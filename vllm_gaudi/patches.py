@@ -400,7 +400,7 @@ def _patch_linear_apply_flattened() -> None:
         except ImportError:
             continue
         if hasattr(_mod, "apply_flattened"):
-            _mod.apply_flattened = _hpu_apply_unflattened
+            _mod.apply_flattened = _hpu_apply_unflattened  # type: ignore[attr-defined]
 
 
 _GRANITE_LEGACY_LAYER_ALIASES = {
