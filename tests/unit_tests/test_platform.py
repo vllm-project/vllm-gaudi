@@ -692,8 +692,10 @@ def test_replayssm_is_refused_at_startup(use_replayssm):
 # Features the HPU runner does not wire for pipeline parallelism: (feature, enable).
 _UNSUPPORTED_WITH_PIPELINE_PARALLELISM = [
     ("speculative decoding with pipeline parallelism", lambda c: setattr(c, "speculative_config", _spec_config())),
-    ("pooling models with pipeline parallelism", lambda c: setattr(c.model_config, "runner_type", "pooling")),
-    ("multimodal models with pipeline parallelism", lambda c: setattr(c.model_config, "is_multimodal_model", True)),
+    ("Ernie 4.5 VL MoE with pipeline parallelism",
+     lambda c: setattr(c.model_config, "architecture", "Ernie4_5_VLMoeForConditionalGeneration")),
+    ("sequence-parallel MoE with pipeline parallelism",
+     lambda c: setattr(c.parallel_config, "use_sequence_parallel_moe", True)),
 ]
 
 
@@ -709,6 +711,44 @@ def test_features_without_pipeline_parallel_support_fail_at_startup(feature, ena
         return
     with pytest.raises(ValueError, match=f"HPU does not support: {re.escape(feature)}\\."):
         _run_check_and_update_config(vllm_config)
+
+
+def test_multimodal_models_pass_startup_with_pipeline_parallelism():
+    vllm_config = _engine_config(pipeline_parallel_size=2)
+    vllm_config.model_config.is_multimodal_model = True
+    _run_check_and_update_config(vllm_config)
+
+
+def _set_kv_connector(vllm_config, source):
+    if source == "kv_transfer_config":
+        vllm_config.kv_transfer_config = SimpleNamespace(kv_connector="OffloadingConnector")
+    else:
+        # --kv-offloading-size creates the connector config only after the platform hook.
+        vllm_config.kv_transfer_config = None
+        vllm_config.cache_config.kv_offloading_size = 4.0
+
+
+@pytest.mark.parametrize("source", ["kv_transfer_config", "kv_offloading_size"])
+@pytest.mark.parametrize("runner_type, pipeline_parallel_size, refused", [("pooling", 2, True), ("pooling", 1, False),
+                                                                          ("generate", 2, False)])
+def test_kv_connectors_with_pooling_and_pipeline_parallelism_fail_at_startup(source, runner_type,
+                                                                             pipeline_parallel_size, refused):
+    """The pooling path binds no connector metadata, so an earlier PP stage would wait for an unbound save."""
+    vllm_config = _engine_config(pipeline_parallel_size=pipeline_parallel_size)
+    vllm_config.model_config.runner_type = runner_type
+    _set_kv_connector(vllm_config, source)
+    if not refused:
+        _run_check_and_update_config(vllm_config)
+        return
+    feature = "KV connectors with pooling models and pipeline parallelism"
+    with pytest.raises(ValueError, match=f"HPU does not support: {re.escape(feature)}\\."):
+        _run_check_and_update_config(vllm_config)
+
+
+def test_pooling_models_pass_startup_with_pipeline_parallelism():
+    vllm_config = _engine_config(pipeline_parallel_size=2)
+    vllm_config.model_config.runner_type = "pooling"
+    _run_check_and_update_config(vllm_config)
 
 
 @pytest.mark.parametrize("pipeline_parallel_size, expected", [(1, True), (2, False)])
