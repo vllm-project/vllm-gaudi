@@ -3,6 +3,7 @@
 
 import pytest
 
+from vllm_gaudi.extension.logger import logger
 from vllm_gaudi.extension.runtime import clear_config, finalize_config, get_config
 
 # Values that a real boot derives from the installed Habana stack (device,
@@ -27,6 +28,11 @@ def reset_runtime_config():
 
 
 def _finalize_boot(monkeypatch, bridge_mode, **boot_env):
+    # Keep every case hermetic against a shell that exports VLLM_DEVELOPER_MODE:
+    # it downgrades the guard's refusal to a warning, which would flip the
+    # reject cases to DID NOT RAISE. Cases that exercise the opt-out set it
+    # back through boot_env.
+    monkeypatch.delenv('VLLM_DEVELOPER_MODE', raising=False)
     for name, value in boot_env.items():
         monkeypatch.setenv(name, value)
     get_config(**_HERMETIC_BOOT, bridge_mode=bridge_mode)
@@ -44,6 +50,19 @@ def test_finalize_rejects_disabled_eager_pipeline_in_eager_mode(monkeypatch, val
     message = str(excinfo.value)
     assert 'PT_HPU_EAGER_PIPELINE_ENABLE' in message
     assert 'issues/1855' in message
+
+
+def test_finalize_warns_but_boots_with_developer_mode(monkeypatch):
+    # The opt-out: VLLM_DEVELOPER_MODE downgrades the guard's refusal to a
+    # warning, so developer boots keep working while the boot log still names
+    # the knob and the issue.
+    warnings = []
+    monkeypatch.setattr(logger(), 'warning', warnings.append)
+    config = _finalize_boot(monkeypatch, bridge_mode='eager', VLLM_DEVELOPER_MODE='1', PT_HPU_EAGER_PIPELINE_ENABLE='0')
+    assert config is not None
+    assert len(warnings) == 1
+    assert 'PT_HPU_EAGER_PIPELINE_ENABLE' in warnings[0]
+    assert 'issues/1855' in warnings[0]
 
 
 def test_finalize_allows_disabled_eager_pipeline_in_lazy_mode(monkeypatch):

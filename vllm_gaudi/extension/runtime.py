@@ -67,18 +67,22 @@ def _reject_unsupported_env_combinations(config):
     streamed requests hang mid-generation or the EngineCore dies while
     health signals stay green. The failure lives below the Python layer,
     so the engine refuses to start instead of serving traffic it cannot
-    complete.
+    complete. With VLLM_DEVELOPER_MODE set, the refusal is downgraded to
+    a warning so developer boots can still reach the combination.
     """
-    if config.get('VLLM_DEVELOPER_MODE'):
-        return
     raw = os.environ.get('PT_HPU_EAGER_PIPELINE_ENABLE')
-    if raw not in (None, '') and not boolean(raw) and config.get('bridge_mode') == 'eager':
-        raise RuntimeError(f'PT_HPU_EAGER_PIPELINE_ENABLE={raw} disables the Habana eager pipeline, '
-                           'which is not supported on the eager PT bridge backend: long streamed requests '
-                           'can stall generation (see https://github.com/vllm-project/vllm-gaudi/issues/1855) '
-                           'or cause EngineCore failure while the engine appears healthy. '
-                           'Unset PT_HPU_EAGER_PIPELINE_ENABLE (the default, 1, enables the pipeline) '
-                           'or set it explicitly to 1 and restart.')
+    if raw in (None, '') or boolean(raw) or config.get('bridge_mode') != 'eager':
+        return
+    msg = (f'PT_HPU_EAGER_PIPELINE_ENABLE={raw} disables the Habana eager pipeline, '
+           'which is not supported on the eager PT bridge backend: long streamed requests '
+           'can stall generation (see https://github.com/vllm-project/vllm-gaudi/issues/1855) '
+           'or cause EngineCore failure while the engine appears healthy. '
+           'Unset PT_HPU_EAGER_PIPELINE_ENABLE (the default, 1, enables the pipeline) '
+           'or set it explicitly to 1 and restart.')
+    if config.get('VLLM_DEVELOPER_MODE'):
+        logger().warning(msg)
+        return
+    raise RuntimeError(msg)
 
 
 def finalize_config():
