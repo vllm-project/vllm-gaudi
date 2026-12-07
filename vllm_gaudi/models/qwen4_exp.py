@@ -33,8 +33,11 @@ Known HPU bring-up limitations (intentional):
   n-gram trailing-token history are module-allocated buffers keyed by the
   GDN compact-allocator state-slot id (stable per live request).  They are
   not scheduler-managed blocks, so prefix-cache resume does not restore
-  them: run with prefix caching disabled (the default for hybrid models on
-  HPU) until the side caches move to scheduler-owned blocks.
+  them: run with prefix caching explicitly disabled
+  (``--no-enable-prefix-caching``; it is enabled by default for generative
+  hybrid models at the pinned vLLM, and ``HpuQwen4ExpForCausalLM.__init__``
+  rejects leaving it on) until the side caches move to scheduler-owned
+  blocks.
 * Speculative decoding (MTP) is not wired: the checkpoint's MTP head is
   dropped at load.
 
@@ -644,10 +647,7 @@ class HpuQSAIndexer(nn.Module):
         # keep only the chunk's last cr real rows: every offset is then
         # written exactly once.  Decode writes one row per request.
         ring_offset = logical_positions % cr
-        if md.is_prompt:
-            ring_ok = token_mask & (logical_positions >= md.ctx0 + md.qlen - cr)
-        else:
-            ring_ok = token_mask
+        ring_ok = token_mask & (logical_positions >= md.ctx0 + md.qlen - cr) if md.is_prompt else token_mask
         rows = ring_ok.nonzero(as_tuple=False).reshape(-1)
         if rows.numel():
             self.raw_key_ring[slot[rows], ring_offset[rows]] = \
@@ -1902,19 +1902,28 @@ class HpuQwen4ExpModel(nn.Module):
         # Slot budget: the GDN compact allocator indexes the side caches by
         # base_slot * num_gdn_groups + g_offset + 1 (slot 0 = reserved pad; see
         # hpu_model_runner.py compact GDN allocation), so the largest id is
-        # max_reqs * num_gdn_groups. num_gdn_groups is the runner's count of
-        # GDN mamba kv-cache groups (the "GDN compact tensor" debug line);
-        # _gdn_groups = 2 below stays >= that count as conservative headroom.
-        # Every forward re-checks the unclamped slot ids against num_slots
-        # (HpuQwen4ExpModel.forward) and raises instead of silently aliasing
-        # side caches if the sizing is ever outrun.
+        # max_reqs * num_gdn_groups. num_gdn_groups is the scheduler's count
+        # of GDN mamba kv-cache groups (the "GDN compact tensor" debug line):
+        # the KV-cache planner buckets layers by attention type and splits
+        # each bucket into groups of min(bucket sizes) layers (the
+        # uniform-page-size grouping in vllm/v1/core/kv_cache_planning.py),
+        # so on this two-bucket architecture ceil(gdn / min(gdn, other)) is a
+        # safe upper bound of that count: 3 for Qwen3.8-Flash-Next (36 GDN
+        # and 12 sparse layers; measured 3 on HPU with prefix caching off as
+        # well). Every forward re-checks the unclamped slot ids against
+        # num_slots (HpuQwen4ExpModel.forward) and raises instead of silently
+        # aliasing side caches if this bound is ever outrun.
         max_reqs = int(vllm_config.scheduler_config.max_num_seqs)
         profile_bs = max_reqs
         for env_key in ("VLLM_PROFILE_PROMPT", "VLLM_PROFILE_DECODE"):
             env_value = os.environ.get(env_key)
             if env_value:
                 profile_bs = max(profile_bs, int(env_value.split(",")[0]))
-        _gdn_groups = 2  # >= runner's num_gdn_groups for this checkpoint; headroom, see above
+        layer_types = list(config.layer_types)
+        gdn_layers = sum(1 for t in layer_types if t in ("linear_attention", "gdn_attention"))
+        other_layers = len(layer_types) - gdn_layers
+        group_size = min(gdn_layers, other_layers) if other_layers else gdn_layers
+        _gdn_groups = (gdn_layers + group_size - 1) // group_size if group_size else 1
         self.num_slots = profile_bs * _gdn_groups + 8
         # Compressed QSA rows per request: one per completed compress group.
         max_len = int(vllm_config.model_config.max_model_len)
@@ -1927,7 +1936,6 @@ class HpuQwen4ExpModel(nn.Module):
             prefix=f"{prefix}.embed_tokens" if prefix else "embed_tokens",
         )
 
-        layer_types = list(config.layer_types)
         ple_map = {abs_id - 1: idx for idx, abs_id in enumerate(sorted(set(config.ple_layer_ids or [])))}
 
         def get_layer(prefix: str) -> HpuQwen4ExpDecoderLayer:
@@ -2096,6 +2104,10 @@ class HpuQwen4ExpForCausalLM(nn.Module, IsHybrid):
                         "align") == "all":
             raise NotImplementedError("Qwen4Exp currently does not support 'all' prefix caching, "
                                       "please use '--mamba-cache-mode=align' instead")
+        if vllm_config.cache_config is not None and \
+                getattr(vllm_config.cache_config, "enable_prefix_caching", False):
+            raise NotImplementedError("Qwen4Exp currently does not support prefix caching, "
+                                      "please use '--no-enable-prefix-caching' instead")
         config = vllm_config.model_config.hf_text_config
         self.config = config
         self.model = HpuQwen4ExpModel(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
