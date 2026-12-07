@@ -41,6 +41,7 @@ def _clean_env():
         "PT_HPU_WEIGHT_SHARING",
         "PT_HPU_ENABLE_LAZY_COLLECTIVES",
         "VLLM_COMPACT_GDN",
+        "VLLM_ALLOW_GDN_SPEC",
         "PT_HPU_ENABLE_SYNAPSE_INPUT_REUSE",
         *_EAGER_ONLY_VARS,
     )
@@ -152,7 +153,8 @@ def _fake_vllm_config(*,
                       gdn_layers=0,
                       kv_transfer=None,
                       prefix_caching=False,
-                      is_hybrid=False):
+                      is_hybrid=False,
+                      spec=None):
     """Minimal vllm_config stub for the compact-GDN detection helpers."""
 
     def get_num_layers_by_block_type(parallel_config, block_type):
@@ -168,6 +170,7 @@ def _fake_vllm_config(*,
         parallel_config=SimpleNamespace(),
         kv_transfer_config=kv_transfer,
         cache_config=SimpleNamespace(enable_prefix_caching=prefix_caching),
+        speculative_config=spec,
     )
 
 
@@ -299,6 +302,88 @@ def test_synapse_input_reuse_lazy_is_noop():
     with _set_lazy(True):
         HpuPlatform._maybe_disable_synapse_input_reuse(_fake_vllm_config(gdn_layers=4))
     assert "PT_HPU_ENABLE_SYNAPSE_INPUT_REUSE" not in os.environ
+
+
+# ---------------------------------------------------------------------------
+# Hybrid-GDN speculative guard (startup error in _unsupported_engine_features)
+# ---------------------------------------------------------------------------
+
+
+def test_num_gdn_layers_counts_gdn_block_types():
+    assert HpuPlatform._num_gdn_layers(_fake_vllm_config(gdn_layers=48)) == 48
+    assert HpuPlatform._num_gdn_layers(_fake_vllm_config(gdn_layers=0)) == 0
+
+
+def test_num_gdn_layers_excludes_granitemoehybrid():
+    cfg = _fake_vllm_config(model_type="granitemoehybrid", gdn_layers=4)
+    assert HpuPlatform._num_gdn_layers(cfg) == 0
+
+
+def test_num_gdn_layers_defensive_zero_on_unusable_config():
+    assert HpuPlatform._num_gdn_layers(SimpleNamespace(model_config=None, parallel_config=SimpleNamespace())) == 0
+
+    def boom(parallel_config, block_type):
+        raise RuntimeError("no layer types in config")
+
+    model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3_next"),
+                                   get_num_layers_by_block_type=boom)
+    cfg = SimpleNamespace(model_config=model_config, parallel_config=SimpleNamespace())
+    assert HpuPlatform._num_gdn_layers(cfg) == 0
+
+
+def _fake_spec_config():
+    """Minimal SpeculativeConfig stub: the fields _unsupported_engine_features reads."""
+    return SimpleNamespace(
+        method="ngram",
+        custom_method=None,
+        speculator_config=None,
+        enable_adaptive_verification=False,
+        draft_lm_head_quantization=None,
+        draft_model_config=None,
+    )
+
+
+def _gdn_spec_rejections(vllm_config):
+    return [u for u in HpuPlatform._unsupported_engine_features(vllm_config) if "hybrid-GDN" in u]
+
+
+def test_unsupported_engine_features_rejects_spec_on_gdn_model():
+    cfg = _fake_vllm_config(gdn_layers=48, spec=_fake_spec_config())
+    rejections = _gdn_spec_rejections(cfg)
+    assert len(rejections) == 1
+    assert rejections[0].startswith("speculative decoding on hybrid-GDN models")
+    assert "VLLM_ALLOW_GDN_SPEC=1" in rejections[0]
+    with pytest.raises(ValueError, match="hybrid-GDN"):
+        HpuPlatform._reject_unsupported_engine_features(cfg)
+
+
+def test_no_gdn_spec_rejection_without_gdn_layers():
+    cfg = _fake_vllm_config(gdn_layers=0, spec=_fake_spec_config())
+    assert _gdn_spec_rejections(cfg) == []
+
+
+def test_no_gdn_spec_rejection_without_speculative_config():
+    cfg = _fake_vllm_config(gdn_layers=48, spec=None)
+    assert _gdn_spec_rejections(cfg) == []
+
+
+def test_gdn_spec_rejected_for_granitemoehybrid():
+    # Plain mamba hybrids relabeled by transformers must not trip the guard.
+    cfg = _fake_vllm_config(model_type="granitemoehybrid", gdn_layers=4, spec=_fake_spec_config())
+    assert _gdn_spec_rejections(cfg) == []
+
+
+@pytest.mark.parametrize("value", ["1", "true"])
+def test_gdn_spec_escape_hatch_env_values_allow_spec(value):
+    os.environ["VLLM_ALLOW_GDN_SPEC"] = value
+    cfg = _fake_vllm_config(gdn_layers=48, spec=_fake_spec_config())
+    assert _gdn_spec_rejections(cfg) == []
+
+
+def test_gdn_spec_escape_hatch_default_zero_stays_rejected():
+    os.environ["VLLM_ALLOW_GDN_SPEC"] = "0"
+    cfg = _fake_vllm_config(gdn_layers=48, spec=_fake_spec_config())
+    assert len(_gdn_spec_rejections(cfg)) == 1
 
 
 # ---------------------------------------------------------------------------
