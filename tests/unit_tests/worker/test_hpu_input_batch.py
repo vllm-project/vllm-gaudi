@@ -1168,6 +1168,7 @@ def test_chunk_gate_more_rows_than_requests_placeholder_count(monkeypatch):
     assert ph.dtype == torch.int32 and ph2.dtype == torch.int32
     assert bool((ph == -1).all()) and bool((ph2 == -1).all())
 
+
 def _reasoning_batch(device: str, max_num_reqs: int) -> InputBatch:
     reasoning_config = MagicMock(spec=ReasoningConfig,
                                  enabled=True,
@@ -1247,4 +1248,3 @@ def test_thinking_budget_view_rekeys_rows_of_the_call(device: str):
     assert view._state[0] is holder._state[2]
     # Budgeted rows get their outputs; the row without a budget or penalties does not.
     assert metadata.output_token_ids == [outputs["req_2"], [], outputs["req_1"], outputs["req_2"], outputs["req_2"]]
-
