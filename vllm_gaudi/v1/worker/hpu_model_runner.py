@@ -7584,9 +7584,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         mm_options = None
         if width is not None and height is not None:
             if modality in image_like_modalities:
-                # Keyed as "image" only to mark the raw path as active; the raw
-                # branch below does not read mm_options, so the key/modality
-                # mismatch for vision_chunk is harmless.
+                # Keyed as "image" to select the raw path. The raw branch passes
+                # it to get_dummy_inputs only for the prompt; the dummy items it
+                # builds are replaced by the raw images, so the key/modality
+                # mismatch for vision_chunk does not matter.
                 mm_options = {"image": ImageDummyOptions(count=count, width=width, height=height)}
             elif modality == 'video':
                 mm_options = {
