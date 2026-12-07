@@ -38,8 +38,8 @@ import torch
 # load-bearing for correctness: the KDA state is a whole-context accumulator that keeps growing as the per-key
 # decay approaches 1, so low-precision state COMPUTE error compounds over the sequence (bf16 state STORAGE,
 # i.e. the ssm cache dtype, is unaffected by this flag). Measured: the bf16 output matches the fp32 one to
-# ~2e-4 in absolute terms, but the 50-step relative state drift reaches ~1e-2. Do not re-enable bf16 compute
-# without a numerics analysis.
+# ~2e-4 in absolute terms, but the 50-step relative state drift reaches ~1e-2. Keep the fp32 default unless a
+# numerics review covers your workload.
 _KDA_COMPUTE_FP32 = os.getenv("VLLM_KDA_COMPUTE_FP32", "1") == "1"
 _KDA_COMPUTE_DTYPE = torch.float32 if _KDA_COMPUTE_FP32 else torch.bfloat16
 
@@ -531,9 +531,16 @@ def kda_chunked_steps_vec(state: torch.Tensor,
     return out[:, :seq_len].clone(memory_format=torch.contiguous_format), s_t.transpose(-1, -2)
 
 
-def _prepare_qkv_gates(conv_out: torch.Tensor, raw_g: torch.Tensor, raw_beta: torch.Tensor, A_log: torch.Tensor,
-                       dt_bias: torch.Tensor, lower_bound: float | None, num_heads: int, head_dim: int,
-                       token_mask: torch.Tensor | None, dt: torch.dtype = torch.float32):
+def _prepare_qkv_gates(conv_out: torch.Tensor,
+                       raw_g: torch.Tensor,
+                       raw_beta: torch.Tensor,
+                       A_log: torch.Tensor,
+                       dt_bias: torch.Tensor,
+                       lower_bound: float | None,
+                       num_heads: int,
+                       head_dim: int,
+                       token_mask: torch.Tensor | None,
+                       dt: torch.dtype = torch.float32):
     """conv_out [B,L,3P] (after silu), raw_g [B,L,P], raw_beta [B,L,H] -> q,k,v,g,beta in dtype ``dt``, [B,L,H,*].
 
     For a compute dtype other than float32, q/k are l2-normalized AFTER the cast (the norm is computed in
@@ -544,8 +551,8 @@ def _prepare_qkv_gates(conv_out: torch.Tensor, raw_g: torch.Tensor, raw_beta: to
     q = q.reshape(bsz, seq_len, num_heads, head_dim)
     k = k.reshape(bsz, seq_len, num_heads, head_dim)
     v = v.reshape(bsz, seq_len, num_heads, head_dim)
-    q = l2norm(q if dt is torch.float32 else q.to(torch.bfloat16)) * (head_dim**-0.5)
-    k = l2norm(k if dt is torch.float32 else k.to(torch.bfloat16))
+    q = l2norm(q if dt is torch.float32 else q.to(dt)) * (head_dim**-0.5)
+    k = l2norm(k if dt is torch.float32 else k.to(dt))
     g = kda_gate(raw_g.reshape(bsz, seq_len, num_heads, head_dim), A_log, dt_bias.reshape(num_heads, head_dim),
                  lower_bound).to(dt)
     beta = torch.sigmoid(raw_beta.float()).to(dt)
@@ -666,8 +673,16 @@ def kda_decode_step(mixed_qkv: torch.Tensor, raw_g: torch.Tensor, raw_beta: torc
 
     # recurrent step on the LOCAL state copy: the per-op sequence matches kda_recurrent_step (bit-identical in
     # fp32) and stays traceable, since only this out-of-graph-input copy is mutated
-    q, k, v, g, beta = _prepare_qkv_gates(conv_out.unsqueeze(1), raw_g.unsqueeze(1), raw_beta.unsqueeze(1), A_log,
-                                          dt_bias, lower_bound, num_heads, head_dim, None, dt=_KDA_COMPUTE_DTYPE)
+    q, k, v, g, beta = _prepare_qkv_gates(conv_out.unsqueeze(1),
+                                          raw_g.unsqueeze(1),
+                                          raw_beta.unsqueeze(1),
+                                          A_log,
+                                          dt_bias,
+                                          lower_bound,
+                                          num_heads,
+                                          head_dim,
+                                          None,
+                                          dt=_KDA_COMPUTE_DTYPE)
     state = read_ssm_state(ssm_cache, slots).to(_KDA_COMPUTE_DTYPE)
     q0, k0, v0 = q[:, 0], k[:, 0], v[:, 0]
     dec = torch.exp(g[:, 0])

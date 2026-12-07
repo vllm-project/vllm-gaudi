@@ -702,15 +702,17 @@ def _load_kda_at(name: str):
 
 def test_kda_compute_fp32_flag_defaults_and_parses(monkeypatch):
     """The decode compute dtype is read from VLLM_KDA_COMPUTE_FP32 at import time (default: float32)."""
-    monkeypatch.delenv("VLLM_KDA_COMPUTE_FP32", raising=False)
-    assert _load_kda_at("kda_gate_test_default")._KDA_COMPUTE_DTYPE is torch.float32
-    monkeypatch.setenv("VLLM_KDA_COMPUTE_FP32", "1")
-    assert _load_kda_at("kda_gate_test_on")._KDA_COMPUTE_DTYPE is torch.float32
-    monkeypatch.setenv("VLLM_KDA_COMPUTE_FP32", "0")
-    assert _load_kda_at("kda_gate_test_off")._KDA_COMPUTE_DTYPE is torch.bfloat16
-    finally_modules = ("kda_gate_test_default", "kda_gate_test_on", "kda_gate_test_off")
-    for name in finally_modules:
-        sys.modules.pop(name, None)
+    names = ("kda_gate_test_default", "kda_gate_test_on", "kda_gate_test_off")
+    try:
+        monkeypatch.delenv("VLLM_KDA_COMPUTE_FP32", raising=False)
+        assert _load_kda_at("kda_gate_test_default")._KDA_COMPUTE_DTYPE is torch.float32
+        monkeypatch.setenv("VLLM_KDA_COMPUTE_FP32", "1")
+        assert _load_kda_at("kda_gate_test_on")._KDA_COMPUTE_DTYPE is torch.float32
+        monkeypatch.setenv("VLLM_KDA_COMPUTE_FP32", "0")
+        assert _load_kda_at("kda_gate_test_off")._KDA_COMPUTE_DTYPE is torch.bfloat16
+    finally:
+        for name in names:
+            sys.modules.pop(name, None)
 
 
 def test_bf16_decode_compute_stays_close_to_fp32_reference(monkeypatch):
@@ -770,7 +772,8 @@ def test_bf16_decode_compute_stays_close_to_fp32_reference(monkeypatch):
 
         compiled = torch.compile(step,
                                  backend=aot_autograd(fw_compiler=capture, keep_inference_input_mutations=True),
-                                 dynamic=False, fullgraph=True)
+                                 dynamic=False,
+                                 fullgraph=True)
         out, _, _, _ = compiled(tok["mixed_qkv"], tok["raw_g"], tok["raw_beta"], *caches)
         assert graphs
         targets = {str(n.target) for gm in graphs for n in gm.graph.nodes if n.op == "call_function"}
@@ -1663,11 +1666,9 @@ def _load_kimi_layer_module(monkeypatch):
     ext_logger = types.ModuleType("vllm_gaudi.extension.logger")
     ext_logger.logger = lambda: logging.getLogger("kimi_k3_kda_test")
     for name, mod in (("vllm_gaudi", types.ModuleType("vllm_gaudi")),
-                      ("vllm_gaudi.ops", types.ModuleType("vllm_gaudi.ops")),
-                      ("vllm_gaudi.ops.hpu_kda_pytorch", kda),
+                      ("vllm_gaudi.ops", types.ModuleType("vllm_gaudi.ops")), ("vllm_gaudi.ops.hpu_kda_pytorch", kda),
                       ("vllm_gaudi.extension", types.ModuleType("vllm_gaudi.extension")),
-                      ("vllm_gaudi.extension.logger", ext_logger),
-                      ("vllm_gaudi.envs", _load_envs_module(monkeypatch))):
+                      ("vllm_gaudi.extension.logger", ext_logger), ("vllm_gaudi.envs", _load_envs_module(monkeypatch))):
         monkeypatch.setitem(sys.modules, name, mod)
     path = pathlib.Path(__file__).resolve().parents[3] / "vllm_gaudi" / "models" / "kimi_k3_kda.py"
     spec = importlib.util.spec_from_file_location("kimi_k3_kda_under_test", path)
