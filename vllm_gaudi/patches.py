@@ -100,6 +100,19 @@ Currently:
 
 * ``Gemma4VisionRotaryEmbedding.forward`` — restore the FP32 matmul vision RoPE
   from transformers <= 5.18 (huggingface/transformers#49265 changed it).
+
+* ``apply_flattened`` in ``vllm.model_executor.layers.linear`` and
+  ``vllm.lora.layers.base_linear`` — upstream PR #66547 views ``[batch, seq,
+  hidden]`` activations as 2D before every linear ``quant_method.apply`` and
+  views the output back to 3D.  In ``RowParallelLinear`` that 3D output is a
+  view of the 2D GEMM result, and ``HpuCommunicator.all_reduce`` reduces it in
+  place.  In lazy mode an in-place collective on a view is materialized and
+  written back to its base around every all-reduce, so TP>1 decode is slower
+  (~6.5% output throughput on llama3.3-70B TP4 bf16); single-card and
+  torch.compile runs are not affected.  We call ``apply`` on the activation as
+  passed, as before that PR.  Remove this once in-place collectives on views
+  are as fast as on plain tensors in lazy mode on Gaudi, or once upstream lets
+  a platform opt out of the 2D view; re-measure TP4 decode throughput first.
 """
 
 import functools
@@ -367,6 +380,27 @@ def _patch_batched_count_greater_than() -> None:
     """
     for _mod in _v1_sample_modules("ops.logprobs") + _v1_sample_modules("sampler"):
         _mod.batched_count_greater_than = _hpu_batched_count_greater_than
+
+
+def _hpu_apply_unflattened(fn: Callable[[Any], torch.Tensor], x: Any) -> torch.Tensor:
+    """HPU replacement for ``apply_flattened``: call ``fn`` on ``x`` as passed."""
+    return fn(x)
+
+
+def _patch_linear_apply_flattened() -> None:
+    """Replace ``apply_flattened`` in the modules that call it.
+
+    Deferred to ``load_general_plugins`` time so the ``vllm.model_executor``
+    import runs after platform initialisation.  The LoRA module imports the
+    function by name, so it is replaced there as well.
+    """
+    for _name in ("vllm.model_executor.layers.linear", "vllm.lora.layers.base_linear"):
+        try:
+            _mod = importlib.import_module(_name)
+        except ImportError:
+            continue
+        if hasattr(_mod, "apply_flattened"):
+            _mod.apply_flattened = _hpu_apply_unflattened  # type: ignore[attr-defined]
 
 
 _GRANITE_LEGACY_LAYER_ALIASES = {
@@ -2094,6 +2128,7 @@ def apply() -> None:
         _original_load_general()
         _patch_cleanup_dist_env_and_memory()
         _patch_batched_count_greater_than()
+        _patch_linear_apply_flattened()
         _patch_gather_logprobs()
         _patch_granite_hybrid_layer_types()
         _patch_get_num_layers_by_block_type()
