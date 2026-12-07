@@ -32,11 +32,13 @@ def eager_deferred_sampling_warning(max_model_len: int, free_device_bytes: float
     cannot exceed ``max_model_len``.
 
     The comparison is one-sided: a warning means the cap-class ask cannot
-    fit even in boot-time free memory -- on the report that is the
-    deterministic death for that request class -- while ``None`` is not a
-    survival claim, because device memory consumed between boot and the
-    first sampling pass is not modeled. The report includes a 1M-class
-    failure whose boot held more free memory than its ask.
+    fit even in the boot-time gpu_memory_utilization margin (memory left
+    once the KV cache and HPU graph reservations are spent) -- on the
+    report that is the deterministic death for that request class --
+    while ``None`` is not a survival claim, because device memory
+    consumed between boot and the first sampling pass is not modeled.
+    The report includes a 1M-class failure whose boot held more free
+    memory than its ask.
     """
     blockpad = max_model_len - 64
     if blockpad <= 0:
@@ -50,7 +52,8 @@ def eager_deferred_sampling_warning(max_model_len: int, free_device_bytes: float
         f'{ask_bytes / 2**30:.1f} GiB ({ask_bytes} B on the measured model class) at its first '
         f'sampling pass (https://github.com/vllm-project/vllm-gaudi/issues/1846): under the eager PT bridge '
         f'with the default \'exp\' bucketing tree, a near-cap request (prompt + generation close '
-        f'to max_model_len={max_model_len}) triggers this deferred allocation; free device memory is '
+        f'to max_model_len={max_model_len}) triggers this deferred allocation; the gpu_memory_utilization '
+        f'margin (memory left once the KV cache and HPU graph reservations are spent) is '
         f'{free_device_bytes / 2**30:.1f} GiB -- on the measured Qwen3.8 GDN hybrid this aborts all workers. '
         f'The allocation is authored below the Python layer (deferred pipeline materialization) and its '
         f'per-token width is model-geometry dependent, so verify against your own model. The measured remedy for '

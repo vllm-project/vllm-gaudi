@@ -8812,7 +8812,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
     def _warn_deferred_sampling_ask(self) -> None:
         """Boot-time advisory for the eager deferred-sampling OOM class (#1846).
 
-        Near-cap requests deterministically exhaust device memory at their
+        Near-cap requests may hit a deferred device allocation at their
         first sampling pass under the eager bridge with the 'exp' bucketing
         tree. The warning is purely informational: it is scoped to that
         posture ('pad' dissolves the deferred ask into its bucket ladder,
