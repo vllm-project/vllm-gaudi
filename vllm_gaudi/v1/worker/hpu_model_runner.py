@@ -288,31 +288,15 @@ shutdown_inc_called = False
 _MM_WARMUP_GRAPH_WARN_THRESHOLD = 25
 
 
-def _raw_mm_processor_inputs(processor, modality, count, mm_items):
-    """ProcessorInputs for raw warmup items, mirroring upstream get_dummy_inputs."""
-    from vllm.multimodal.processing.inputs import ProcessorInputs
+def _raw_mm_processor_inputs(processor, modality, count, mm_items, seq_len, mm_options):
+    """The processor's own dummy ProcessorInputs with its dummy items replaced by the raw warmup items.
 
-    dummy_builder = processor.dummy_inputs
-    dummy_text = dummy_builder.get_dummy_text({modality: count})
-    mm_data_items = processor.info.parse_mm_data({modality: mm_items}, validate=False)
-
-    # Upstream vllm#53093 removed the text components (str prompt +
-    # tokenization_kwargs) from ProcessorInputs; the prompt is now a
-    # pre-tokenized list[int] and tokenization happens in the caller.
-    # Mirror get_dummy_processor_inputs' tokenization exactly.
-    tokenizer = processor.info.ctx.tokenizer
-    if tokenizer is None:
-        dummy_prompt: list[int] = []
-    else:
-        dummy_prompt = tokenizer.encode(
-            dummy_text,
-            **processor.info.default_tok_params.get_encode_kwargs(),
-        )
-
-    return ProcessorInputs(
-        prompt=dummy_prompt,
-        mm_data_items=mm_data_items,
-    )
+    The prompt and any other field come from processor.get_dummy_inputs, so a processor that encodes its dummy text
+    its own way (Kimi-K3 keeps every placeholder apart) gets a prompt it can match. Plain tokenizer.encode of the
+    dummy text can merge adjacent placeholders into other tokens.
+    """
+    dummy = processor.get_dummy_inputs(seq_len=seq_len, mm_counts={modality: count}, mm_options=mm_options)
+    return replace(dummy, mm_data_items=processor.info.parse_mm_data({modality: mm_items}, validate=False))
 
 
 @contextlib.contextmanager
@@ -7630,11 +7614,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 # raw image straight through processor.apply lets the model's
                 # resize (smart_resize / navit_resize / ...) pick the exact
                 # same grid as real traffic, guaranteeing a warmup cache hit.
-                processor_inputs = self._build_raw_image_processor_inputs(processor, modality, count, width, height)
+                processor_inputs = self._build_raw_image_processor_inputs(processor, modality, count, width, height,
+                                                                          mm_options)
             elif modality == 'video' and num_frames is not None and not cap_video:
                 # Upstream get_dummy_inputs caps width, height and num_frames independently against the model's
                 # largest size and max_model_len, so the warmed grid can differ from a real video of this shape.
-                processor_inputs = self._build_raw_video_processor_inputs(processor, count, width, height, num_frames)
+                processor_inputs = self._build_raw_video_processor_inputs(processor, count, width, height, num_frames,
+                                                                          mm_options)
             else:
                 # vllm#57967 moved get_dummy_processor_inputs from the dummy builder onto the processor.
                 processor_inputs = processor.get_dummy_inputs(
@@ -7656,13 +7642,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         return dummy_mm_inputs
 
-    def _build_raw_image_processor_inputs(self, processor, modality, count, width, height):
+    def _build_raw_image_processor_inputs(self, processor, modality, count, width, height, mm_options=None):
         """Build ProcessorInputs from raw WxH images, bypassing the upstream
         per-dimension clamp in DummyInputsBuilder._get_dummy_images.
 
-        Mirrors get_dummy_processor_inputs (dummy_text + parse_mm_data +
-        ProcessorInputs) but supplies our own solid image at the requested raw
-        WxH. The upstream builder clamps width and height *independently*
+        Takes the prompt of processor.get_dummy_inputs (called with mm_options,
+        as the capped path would be) but supplies our own solid image at the
+        requested raw WxH. The upstream builder clamps width and height *independently*
         against the model's max-feature size, distorting the aspect ratio so
         the warmed grid stops matching real traffic. Feeding the raw image
         straight through processor.apply lets the model's own resize
@@ -7681,19 +7667,25 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # raw WxH still flows through the model's own resize (navit_resize) and
         # the warmed grid matches real serving traffic.
         mm_items = ([{"type": "image", "image": img} for img in images] if modality == 'vision_chunk' else images)
-        return _raw_mm_processor_inputs(processor, modality, count, mm_items)
+        if mm_options is None:
+            mm_options = {"image": ImageDummyOptions(count=count, width=width, height=height)}
+        return _raw_mm_processor_inputs(processor, modality, count, mm_items, self.model_config_copy.max_model_len,
+                                        mm_options)
 
-    def _build_raw_video_processor_inputs(self, processor, count, width, height, num_frames):
+    def _build_raw_video_processor_inputs(self, processor, count, width, height, num_frames, mm_options=None):
         """Build ProcessorInputs from dummy videos of exactly num_frames frames at WxH.
 
-        Uses the model's own dummy-video builder (which may attach sampling metadata) without overrides, so no axis
-        is capped and the model's resize picks the same grid as a real video of this shape.
+        Uses the model's own dummy-video builder (which attaches the video metadata the model's parser needs) without
+        overrides, so no axis is capped and the model's resize picks the same grid as a real video of this shape.
         """
         videos = processor.dummy_inputs._get_dummy_videos(width=width,
                                                           height=height,
                                                           num_frames=num_frames,
                                                           num_videos=count)
-        return _raw_mm_processor_inputs(processor, 'video', count, videos)
+        if mm_options is None:
+            mm_options = {"video": VideoDummyOptions(count=count, width=width, height=height, num_frames=num_frames)}
+        return _raw_mm_processor_inputs(processor, 'video', count, videos, self.model_config_copy.max_model_len,
+                                        mm_options)
 
     def _get_mm_warmup_processor(self):
         if self._mm_warmup_processor is None:

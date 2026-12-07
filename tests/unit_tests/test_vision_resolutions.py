@@ -22,6 +22,7 @@ from unittest.mock import MagicMock
 import pytest
 from vllm.model_executor.models.qwen2_5_vl import Qwen2_5_VLDummyInputsBuilder
 from vllm.multimodal.parse import ImageSize
+from vllm.multimodal.processing.inputs import ProcessorInputs
 from vllm.multimodal.processing.processor import BaseMultiModalProcessor
 
 from vllm_gaudi.extension.bucketing.vision import HPUVisionBucketManager
@@ -119,11 +120,11 @@ def _call_build_raw_image_processor_inputs(processor, modality, count, width, he
 
 
 def _make_mock_processor():
-    """A processor stub whose parse_mm_data/get_dummy_text just record what
+    """A processor stub whose get_dummy_inputs/parse_mm_data just record what
     they were called with, so tests can assert on the raw mm_data shape
     _build_raw_image_processor_inputs hands them."""
     processor = MagicMock()
-    processor.dummy_inputs.get_dummy_text.return_value = "<dummy>"
+    processor.get_dummy_inputs.return_value = ProcessorInputs(prompt=[1], mm_data_items={})
     processor.info.parse_mm_data.side_effect = lambda mm_data, **kw: mm_data
     return processor
 

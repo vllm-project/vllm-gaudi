@@ -150,3 +150,81 @@ def test_interleaved_prompt_fails_with_the_upstream_encoder(tokenizer):
     from vllm.exceptions import PromptUpdateMismatchError
     with pytest.raises(PromptUpdateMismatchError, match=r"mm_items\['video'\]"):
         _apply(tokenizer, encode_upstream=True)
+
+
+# The HPU multimodal warmup builds exact-shape dummy items itself (HPUModelRunner._build_raw_*_processor_inputs) and
+# must still hand the K3 processor a prompt and items it accepts: every placeholder found, videos with metadata.
+WARMUP_W, WARMUP_H, WARMUP_FRAMES = 56, 28, 8  # 8 frames = 2 chunks
+
+
+class _WarmupInfo(_Info):
+    """_Info plus what get_dummy_inputs and the upstream K3 dummy builder read."""
+
+    def __init__(self, tokenizer):
+        from types import SimpleNamespace
+        from vllm.models.kimi_k3.common.mm_preprocess import KimiK3MultiModalDataParser
+        super().__init__(tokenizer)
+        cfg = dict(K3_MEDIA_PROC_CFG,
+                   patch_size=14,
+                   merge_kernel_size=[2, 2],
+                   in_patch_limit=16384,
+                   patch_limit_on_one_side=512,
+                   fixed_output_tokens=None)
+        self.image_processor = SimpleNamespace(media_proc_cfg=cfg)
+        self.ctx = SimpleNamespace(tokenizer=tokenizer)
+        self.default_tok_params = SimpleNamespace(get_encode_kwargs=lambda: {"add_special_tokens": True})
+        self._parser = KimiK3MultiModalDataParser(media_proc_cfg=cfg, video_needs_metadata=True)
+
+    def get_max_image_size(self, *args):
+        from vllm.multimodal.parse import ImageSize
+        return ImageSize(width=WARMUP_W, height=WARMUP_H)
+
+    def parse_mm_data(self, mm_data, *, validate=True):
+        return self._parser.parse_mm_data(mm_data)
+
+
+def _warmup_processor(tokenizer):
+    from vllm_gaudi.models.kimi_k3_video import _make_classes
+
+    _, builder_cls, processor_cls = _make_classes()
+    proc = object.__new__(processor_cls)
+    proc.info = _WarmupInfo(tokenizer)
+    proc.dummy_inputs = builder_cls(proc.info)
+    return proc
+
+
+def _warmup_inputs(tokenizer, modality, count):
+    from types import SimpleNamespace
+    from vllm_gaudi.v1.worker.hpu_model_runner import HPUModelRunner
+
+    proc = _warmup_processor(tokenizer)
+    runner = SimpleNamespace(model_config_copy=SimpleNamespace(max_model_len=4096))
+    if modality == "video":
+        inputs = HPUModelRunner._build_raw_video_processor_inputs(runner, proc, count, WARMUP_W, WARMUP_H,
+                                                                  WARMUP_FRAMES)
+    else:
+        inputs = HPUModelRunner._build_raw_image_processor_inputs(runner, proc, "image", count, WARMUP_W, WARMUP_H)
+    mm_items = inputs.mm_data_items
+    updates = proc._bind_and_group_updates(proc._get_prompt_updates(mm_items, {}, None), mm_items.get_all_counts())
+    _, placeholders = proc._apply_prompt_updates(inputs.prompt, updates)
+    return inputs, placeholders
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_exact_shape_video_warmup_is_accepted_by_the_k3_processor(tokenizer, count):
+    inputs, placeholders = _warmup_inputs(tokenizer, "video", count)
+    videos = inputs.mm_data_items["video"]
+    assert videos.get_count() == count
+    for i in range(count):
+        frames, metadata = videos.get(i)
+        assert frames.shape == (WARMUP_FRAMES, WARMUP_H, WARMUP_W, 3)  # exact shape, not capped
+        assert metadata["total_num_frames"] == WARMUP_FRAMES
+    assert _count(inputs.prompt, VIDEO_PH_IDS) == count
+    assert [int(v.is_embed.sum()) for v in placeholders["video"]] == [2 * CHUNK_TOKENS] * count
+
+
+def test_raw_image_warmup_keeps_two_adjacent_image_placeholders(tokenizer):
+    inputs, placeholders = _warmup_inputs(tokenizer, "image", 2)
+    assert inputs.mm_data_items["image"].get(0).size == (WARMUP_W, WARMUP_H)
+    assert _count(inputs.prompt, tokenizer.encode(IMAGE_PH, add_special_tokens=False)) == 2
+    assert len(placeholders["image"]) == 2

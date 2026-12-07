@@ -156,10 +156,19 @@ def _make_classes():
             num_videos = mm_counts.get("video", 0)
             if not num_videos:
                 return data
-            overrides = mm_options.get("video") if mm_options else None
-            width = getattr(overrides, "width", None) or DUMMY_VIDEO_WIDTH
-            height = getattr(overrides, "height", None) or DUMMY_VIDEO_HEIGHT
-            num_frames = getattr(overrides, "num_frames", None) or DUMMY_VIDEO_NUM_FRAMES
+            data["video"] = self._get_dummy_videos(width=DUMMY_VIDEO_WIDTH,
+                                                   height=DUMMY_VIDEO_HEIGHT,
+                                                   num_frames=DUMMY_VIDEO_NUM_FRAMES,
+                                                   num_videos=num_videos,
+                                                   overrides=mm_options.get("video") if mm_options else None)
+            return data
+
+        def _get_dummy_videos(self, *, width, height, num_frames, num_videos, overrides=None):
+            # Each video carries the loader metadata the K3 parser requires. Overrides replace the size and frame
+            # count without capping. The HPU multimodal warmup calls this directly for an exact-shape video.
+            width = getattr(overrides, "width", None) or width
+            height = getattr(overrides, "height", None) or height
+            num_frames = getattr(overrides, "num_frames", None) or num_frames
             video = np.full((num_frames, height, width, 3), 255, dtype=np.uint8)
             metadata = {
                 "total_num_frames": num_frames,
@@ -169,8 +178,7 @@ def _make_classes():
                 "frames_indices": list(range(num_frames)),
                 "do_sample_frames": False,
             }
-            data["video"] = [(video, dict(metadata)) for _ in range(num_videos)]
-            return data
+            return [(video, dict(metadata)) for _ in range(num_videos)]
 
     class KimiK3VideoProcessor(KimiK3MultiModalProcessor):
 
