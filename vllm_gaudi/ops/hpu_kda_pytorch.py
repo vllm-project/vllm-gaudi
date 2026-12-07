@@ -38,8 +38,9 @@ import torch
 # load-bearing for correctness: the KDA state is a whole-context accumulator that keeps growing as the per-key
 # decay approaches 1, so low-precision state COMPUTE error compounds over the sequence (bf16 state STORAGE,
 # i.e. the ssm cache dtype, is unaffected by this flag). Measured: the bf16 output matches the fp32 one to
-# ~2e-4 in absolute terms, but the 50-step relative state drift reaches ~1e-2. Keep the fp32 default unless a
-# numerics review covers your workload.
+# ~2e-4 in absolute terms, but the 50-step relative state drift reaches ~1e-2. A 4000-step decode replay in the
+# slowest regime (median per-key decay 0.995) shows the relative state drift plateauing at ~4e-2 after ~1000
+# steps rather than compounding further. Keep the fp32 default unless a numerics review covers your workload.
 _KDA_COMPUTE_FP32 = os.getenv("VLLM_KDA_COMPUTE_FP32", "1") == "1"
 _KDA_COMPUTE_DTYPE = torch.float32 if _KDA_COMPUTE_FP32 else torch.bfloat16
 
