@@ -12,7 +12,7 @@ How a ``video_url`` request flows through the patched model:
    defaults (fps / frame cap) of ``kimi_k3_video_utils``. The K3 processor matches placeholders on token ids only, and
    the placeholder is ordinary text, so it is tokenized on its own: ``encode_k3_text_prompt_with_video`` for text
    prompts (completions, dummy inputs), the ``image_prompts`` hook of the checkpoint chat encoder for chat video parts
-   (``_patch_renderer_chat``).
+   (``_patch_renderer_chat``). The video items follow the renderer's tool-result sort (``_patch_renderer_video_order``).
 2. ``KimiK3VideoProcessor`` samples the frames at ``min(sample_fps, source fps)``, cuts them into chunks of
    ``temporal_merge_kernel_size`` (4) frames and runs the checkpoint image processor on ``video_chunk`` media, which
    gives one ``[t, h, w]`` grid per chunk. The placeholder is replaced by one timestamped media block per chunk.
@@ -56,6 +56,7 @@ from vllm_gaudi.models.kimi_k3_video_utils import (
     rank_row_counts,
     replace_video_parts,
     split_chunks_across_ranks,
+    video_render_order,
 )
 
 # Names of the video keyword arguments of the model (see the module docstring).
@@ -478,6 +479,47 @@ def _patch_renderer_chat(k3_renderer) -> None:
     renderer_cls._apply_chat_template = _apply_chat_template
 
 
+def _patch_renderer_video_order(k3_renderer) -> None:
+    """Puts the video items and UUIDs of a K3 chat request in the order of their placeholders.
+
+    ``render_messages`` and ``render_messages_async`` sort tool results into ``tool_calls`` order
+    (``_normalize_k3_tool_messages``) after parsing, but the parser collects media in request order, and the i-th
+    placeholder of a modality gets the i-th item. Both parse functions, looked up by the renderer at call time, are
+    wrapped to give the video items the same sort; requests without video items are unchanged.
+    """
+    import functools
+
+    orig_parse = k3_renderer.parse_chat_messages
+    orig_parse_async = k3_renderer.parse_chat_messages_async
+    if getattr(orig_parse, _INSTALLED_FLAG, False):
+        return
+
+    def reorder(conversation, mm_data, mm_uuids):
+        videos = (mm_data or {}).get("video")
+        if not isinstance(videos, list):
+            return conversation, mm_data, mm_uuids
+        order = video_render_order(conversation, k3_renderer._normalize_k3_tool_messages)
+        if order is None or len(order) != len(videos):
+            return conversation, mm_data, mm_uuids
+        mm_data = {**mm_data, "video": [videos[i] for i in order]}
+        uuids = (mm_uuids or {}).get("video")
+        if isinstance(uuids, list) and len(uuids) == len(order):
+            mm_uuids = {**mm_uuids, "video": [uuids[i] for i in order]}
+        return conversation, mm_data, mm_uuids
+
+    @functools.wraps(orig_parse)
+    def parse_chat_messages(*args, **kwargs):
+        return reorder(*orig_parse(*args, **kwargs))
+
+    @functools.wraps(orig_parse_async)
+    async def parse_chat_messages_async(*args, **kwargs):
+        return reorder(*await orig_parse_async(*args, **kwargs))
+
+    setattr(parse_chat_messages, _INSTALLED_FLAG, True)
+    k3_renderer.parse_chat_messages = parse_chat_messages
+    k3_renderer.parse_chat_messages_async = parse_chat_messages_async
+
+
 def install_kimi_k3_video() -> None:
     """Add the ``video`` modality to ``vllm.models.kimi_k3.amd.model.KimiK3ForConditionalGeneration`` (K3 only).
 
@@ -503,6 +545,7 @@ def install_kimi_k3_video() -> None:
     # Completions with media: KimiK3Renderer._tokenize_prompt looks the function up by name at call time.
     k3_renderer.encode_k3_text_prompt = encode_k3_text_prompt_with_video
     _patch_renderer_chat(k3_renderer)
+    _patch_renderer_video_order(k3_renderer)
     setattr(model_cls, _INSTALLED_FLAG, True)
 
 

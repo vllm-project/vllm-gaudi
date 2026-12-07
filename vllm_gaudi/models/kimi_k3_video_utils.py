@@ -175,6 +175,24 @@ def replace_video_parts(conversation: Sequence[Any], part: dict[str, Any]) -> li
     return out
 
 
+def video_render_order(conversation: Sequence[Any], sort_messages: Callable[[list[Any]],
+                                                                            list[Any]]) -> list[int] | None:
+    """Indices of the video parts of a parsed conversation (in parse order) in the order ``sort_messages`` puts them.
+
+    ``sort_messages`` reorders messages (the K3 tool-result sort) and must keep unknown message keys. None when the
+    order does not change.
+    """
+    key = "_hpu_k3_message_index"
+    counts = [
+        sum(isinstance(part, dict) and part.get("type") == "video" for part in (_content_parts(message) or ()))
+        for message in conversation
+    ]
+    firsts = [sum(counts[:i]) for i in range(len(counts))]
+    tagged = [{**message, key: i} for i, message in enumerate(conversation)]
+    order = [firsts[m[key]] + k for m in sort_messages(tagged) for k in range(counts[m[key]])]
+    return None if order == sorted(order) else order
+
+
 def media_prompts_in_order(rendered: str, image_placeholder: str, video_marker: str) -> list[str]:
     """The ``image_prompts`` of the K3 chat encoder for a conversation whose video parts became ``video_marker`` text.
 
