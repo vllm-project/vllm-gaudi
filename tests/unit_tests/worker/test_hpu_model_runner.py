@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import numpy as np
 import pytest
 import torch
 from types import SimpleNamespace
@@ -10,7 +11,8 @@ from habana_frameworks.torch.utils.internal import is_lazy
 from vllm.model_executor.model_loader import get_model
 
 from vllm.model_executor.layers.attention import Attention
-from vllm.config import (CacheConfig, ModelConfig, ParallelConfig, SchedulerConfig, VllmConfig, set_current_vllm_config)
+from vllm.config import (CacheConfig, KVTransferConfig, ModelConfig, ParallelConfig, SchedulerConfig, VllmConfig,
+                         set_current_vllm_config)
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.utils.mem_constants import GiB_bytes
@@ -397,6 +399,53 @@ def test_align_and_pad_mrope_positions(model_runner, context_len, query_len, exp
     assert positions.tolist() == expected
 
 
+@pytest.fixture
+def mrope_vllm_config(monkeypatch):
+    """The test config with M-RoPE on, current while the test runs (dist_init needs it)."""
+    monkeypatch.setattr(ModelConfig, "uses_mrope", property(lambda self: True))
+    vllm_config = get_vllm_config()
+    with set_current_vllm_config(vllm_config):
+        yield vllm_config
+
+
+def _pd_mrope_runner(vllm_config: VllmConfig, kv_role: str, prompt_positions: torch.Tensor,
+                     prompt_delta: int) -> HPUModelRunner:
+    """A runner on one side of P/D, whose model returns the given prompt positions and delta."""
+    vllm_config.kv_transfer_config = KVTransferConfig(kv_connector="NixlConnector", kv_role=kv_role)
+    model_config = vllm_config.model_config
+    environment.set_vllm_config(vllm_config)
+    vllm_config.compilation_config.static_forward_context["layer.0"] = Attention(
+        model_config.get_num_kv_heads(vllm_config.parallel_config), model_config.get_head_size(), 0.1)
+    runner = HPUModelRunner(vllm_config, DEVICE)
+    initialize_kv_cache(runner)
+    runner.model = SimpleNamespace(model=SimpleNamespace(
+        get_mrope_input_positions=lambda token_ids, mm_features: (prompt_positions.clone(), prompt_delta)))
+    return runner
+
+
+def test_pd_decode_applies_the_mrope_position_delta_of_the_prefill(mrope_vllm_config, dist_init):
+    """A decode instance that gets the prompt without its image places it with the prefill instance's delta."""
+    runner = _pd_mrope_runner(mrope_vllm_config, "kv_consumer", torch.arange(3).expand(3, -1), 0)
+    params = SamplingParams(extra_args={"kv_transfer_params": {"mrope_position_delta": -1}})
+
+    runner._update_states(_new_request_step("req_0", [1, 2, 3], params))
+
+    assert runner.requests["req_0"].mrope_positions.tolist() == [[0, 0, 1]] * 3
+    assert runner.requests["req_0"].mrope_position_delta == -1
+
+
+def test_pd_prefill_reports_the_mrope_position_delta(mrope_vllm_config, dist_init):
+    """A prefill instance reports each new request's delta once, in its step's KVConnectorOutput."""
+    runner = _pd_mrope_runner(mrope_vllm_config, "kv_producer", torch.tensor([[0, 1, 1]] * 3), -1)
+    step = _new_request_step("req_0", [1, 2, 3], SamplingParams())
+
+    runner._update_states(step)
+
+    output = runner._non_last_pp_rank_output(step, warmup_mode=True)
+    assert output.kv_connector_output.mrope_position_deltas == {"req_0": -1}
+    assert runner._take_mrope_position_deltas() is None
+
+
 class _ReadyEvent:
     """Stands in for the copy-ready event of a finished async device-to-host copy."""
 
@@ -672,6 +721,26 @@ def test_new_request_padded_with_placeholder_drafts_samples_its_last_token(model
     contents, _ = model_runner._extract_prefill_batch_contents(1, 0, [3])
     # Scheduled positions 0, 1, 2 are the last prompt token and the two placeholders.
     assert [c.logits_positions for c in contents if c.req_ids] == [[[0]]]
+
+
+def test_spec_decode_row_crossing_into_next_block_attends_to_it(model_runner, dist_init):
+    """Each verified token of a spec decode step is its own attention row and must see the KV blocks up to its own
+    position. With context 127 and 2 drafts the rows sit at positions 127, 128 and 129: the last two are in the
+    request's second block, which the first row's block table does not contain."""
+    model_runner.use_contiguous_pa = False
+    model_runner._PAD_BLOCK_ID = NUM_BLOCKS
+    model_runner._PAD_SLOT_ID = NUM_BLOCKS * BLOCK_SIZE
+    model_runner.positions_cpu[:3] = torch.tensor([127, 128, 129])
+    model_runner.input_ids_cpu[:3] = torch.tensor([11, 12, 13])
+    block_table = torch.tensor([[5, 9, 0, 0]], dtype=torch.int32)
+
+    data = model_runner._create_decode_input_data(1, [3], np.array([127]), block_table)
+
+    meta = data.attn_metadata
+    blocks, groups, usage = (t.cpu().tolist() for t in (meta.block_list, meta.block_groups, meta.block_usage))
+    rows = [[(b, int(u)) for b, g, u in zip(blocks, groups, usage) if g == row] for row in range(3)]
+    # (block id, tokens used in it) per row: the row's own token is the last one it sees.
+    assert rows == [[(5, 128)], [(5, 128), (9, 1)], [(5, 128), (9, 2)]]
 
 
 def test_update_states_kv_load_failure_drops_discarded_output(model_runner, dist_init, monkeypatch):
@@ -1523,3 +1592,30 @@ def test_compact_gdn_state_idxs_private_slots(monkeypatch):
     assert idxs[0].tolist() == [5, 2, NUM_BLOCKS, NUM_BLOCKS]  # attention group reads its table
     assert idxs[1].tolist() == [2 * 2 + 0 + 1, 7 * 2 + 0 + 1, -1, -1]  # group offset 0
     assert idxs[2].tolist() == [2 * 2 + 1 + 1, 7 * 2 + 1 + 1, -1, -1]  # group offset 1
+
+
+def test_encoder_cache_is_reserved_only_on_the_first_pp_stage(monkeypatch):
+    """Only the first pipeline stage runs the encoder, so the later ones keep no KV cache memory for its cache."""
+    from vllm_gaudi.v1.worker import hpu_model_runner
+
+    monkeypatch.setattr(hpu_model_runner, "get_pp_group", lambda: SimpleNamespace(is_first_rank=False))
+    runner = HPUModelRunner.__new__(HPUModelRunner)
+    runner.supports_mm_inputs = True
+
+    assert runner.get_encoder_cache_bytes() == 0
+
+
+def test_encoder_cache_width_reads_the_model_behind_torch_compile():
+    """Without regional compilation the runner holds torch.compile(adapter); the width is on the model inside."""
+    from vllm_gaudi.v1.worker.hpu_model_runner import HpuModelAdapter
+
+    mm_model = torch.nn.Module()
+    mm_model.visual_dim, mm_model.multiscale_dim = 16, 48
+    adapter = HpuModelAdapter.__new__(HpuModelAdapter)
+    torch.nn.Module.__init__(adapter)
+    adapter.model = mm_model
+    runner = HPUModelRunner.__new__(HPUModelRunner)
+    runner.model_config = SimpleNamespace(get_inputs_embeds_size=lambda: 16)
+
+    for runner.model in (adapter, torch.compile(adapter)):
+        assert runner._encoder_output_width() == 64

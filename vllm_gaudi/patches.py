@@ -626,18 +626,18 @@ def _patch_get_num_layers_by_block_type() -> None:
 
 
 def _patch_use_sequence_parallel_moe() -> None:
-    """Restore the ``data_parallel_size > 1`` guard on ``use_sequence_parallel_moe``.
+    """Keep the ``data_parallel_size > 1`` guard on ``use_sequence_parallel_moe``.
 
     vllm PR #48036 removed ``and self.data_parallel_size > 1`` from
     ``ParallelConfig.use_sequence_parallel_moe`` to enable SP-MoE for DSv3.2 +
-    MTP on a single node. On HPU that flips SP-MoE on for plain EP + TP>1 +
-    DP==1 setups (e.g. Kimi-K2.6 / DeepSeek MLA), whose reduce_scatter /
-    sequence_parallel_chunk reshaping the HPU MLA rotary and RMSNorm ops cannot
-    yet handle, crashing the forward pass. Until those ops support the SP-MoE
-    layout, re-add the DP>1 guard so single-node EP behaves as before.
+    MTP on a single node; at the time that crashed plain EP + TP>1 + DP==1 runs
+    on HPU (e.g. Kimi-K2.6 / DeepSeek MLA). Upstream has the guard again, so
+    this is a no-op at the current pin; it stays as a fallback should the guard
+    go away again. The HPU DeepSeek-V2 forward handles the SP-MoE layout; the
+    HPU Qwen3-Next and Qwen3.5 forwards do not yet.
 
     Guarded by ``inspect.getsource`` so this becomes a no-op if upstream
-    restores the guard or the property's shape changes.
+    keeps the guard or the property's shape changes.
     """
     import inspect
 

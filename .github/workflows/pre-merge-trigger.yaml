@@ -48,8 +48,8 @@ jobs:
             // once all finish late. Start at most this many, in approval order;
             // later ones wait here, but only while a run still fits before the
             // deadline.
-            const MAX_ACTIVE_RUNS = 2;                                   // Gaudi machines
-            const DISPATCH_BY = POLL_DEADLINE - 210 * 60 * 1000;         // 3 h 30 min per run
+            const MAX_ACTIVE_RUNS = 4;                                   // Gaudi machines
+            const DISPATCH_BY = POLL_DEADLINE - 150 * 60 * 1000;         // 2 h 30 min per run
             const SLOT_POLL_MS = 5 * 60 * 1000;
 
             const pr = context.payload.pull_request;
