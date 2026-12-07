@@ -1634,8 +1634,11 @@ _FP8_E4M3_MAX = 448.0
 _INT4_ABS_MAX = 8.0
 _WSCALE_MODES = ("layer", "model")
 # w that vllm-gaudi itself exported to PT_HPU_MOE_INT4_FP8_WSCALE (model mode on a bridge
-# without fp8_weight_scale), so a later model in the same process (a drafter) reuses it.
+# without fp8_weight_scale), and the (op, w13 scales, w2 scales) divided by it. The value is
+# process-wide, so a later model in the same process (a drafter) shares it, and raises it when
+# its own scales need more.
 _AUTO_WSCALE_EXPORTED: Optional[float] = None
+_AUTO_WSCALE_EXPORTED_OPS: list = []
 
 
 def int4_moe_fp8_weight_scale_mode() -> Optional[Union[float, str]]:
@@ -1709,12 +1712,22 @@ def finalize_int4_moe_fp8_weight_scale(model: torch.nn.Module) -> Optional[float
     amax = max(op._int4_fp8_pending[0] for op in ops)
     w = int4_moe_fp8_weight_scale_for(amax)
     per_call = int4_moe_supports_fp8_weight_scale()
-    if not per_call and _AUTO_WSCALE_EXPORTED is not None:
-        # The process-wide value is already in use (an earlier model); keep it if it is safe.
-        int4_moe_check_fp8_weight_scale(amax, _AUTO_WSCALE_EXPORTED,
-                                        "WNA16 MoE (PT_HPU_MOE_INT4_FP8_WSCALE already exported)")
-        w = _AUTO_WSCALE_EXPORTED
+    raised = False
     with torch.no_grad():
+        if not per_call and _AUTO_WSCALE_EXPORTED is not None:
+            # The process-wide value is already in use by an earlier model (graphs are not
+            # compiled yet). Keep it when it is enough; otherwise raise it and rescale the
+            # layers divided before, which stays exact: the ratio of two powers of two is one.
+            if w <= _AUTO_WSCALE_EXPORTED:
+                w = _AUTO_WSCALE_EXPORTED
+            else:
+                ratio = _AUTO_WSCALE_EXPORTED / w
+                for op, w13_scale, w2_scale in _AUTO_WSCALE_EXPORTED_OPS:
+                    w13_scale.mul_(ratio)
+                    w2_scale.mul_(ratio)
+                    op.fp8_weight_scale = w
+                    op._cache_weight_lists()
+                raised = True
         for op in ops:
             _, w13_scale, w2_scale = op._int4_fp8_pending
             w13_scale.mul_(1.0 / w)  # exact: w is a power of two
@@ -1722,13 +1735,16 @@ def finalize_int4_moe_fp8_weight_scale(model: torch.nn.Module) -> Optional[float
             op.fp8_weight_scale = w
             op._int4_fp8_pending = None
             op._cache_weight_lists()
+            if not per_call:
+                _AUTO_WSCALE_EXPORTED_OPS.append((op, w13_scale, w2_scale))
     if not per_call:
         os.environ["PT_HPU_MOE_INT4_FP8_WSCALE"] = repr(w)
         _AUTO_WSCALE_EXPORTED = w
     # vLLM installs handlers on the "vllm" logger tree only, so log under it.
     logging.getLogger("vllm.gaudi.int4_moe").warning(
-        "WNA16 MoE: W4A8 int4 path with one FP8 weight scale %g for %d MoE layers (max group scale %g)%s.", w, len(ops),
-        amax, "" if per_call else ", exported to PT_HPU_MOE_INT4_FP8_WSCALE")
+        "WNA16 MoE: W4A8 int4 path with one FP8 weight scale %g for %d MoE layers (max group scale %g)%s%s.", w,
+        len(ops), amax, "" if per_call else ", exported to PT_HPU_MOE_INT4_FP8_WSCALE",
+        f", raised for all {len(_AUTO_WSCALE_EXPORTED_OPS)} layers so far" if raised else "")
     return w
 
 

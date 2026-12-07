@@ -748,16 +748,23 @@ def test_finalize_int4_moe_fp8_weight_scale_model(monkeypatch, per_call):
     assert hpu_ext_ops.finalize_int4_moe_fp8_weight_scale(model) is None  # nothing pending any more
 
 
-def test_finalize_int4_moe_fp8_weight_scale_keeps_exported(monkeypatch):
-    """Without per-call support, a second model in the process reuses the exported w if it is safe for it."""
-    monkeypatch.setattr(hpu_ext_ops, "_AUTO_WSCALE_EXPORTED", 2.0**-8)
+def test_finalize_int4_moe_fp8_weight_scale_shares_exported(monkeypatch):
+    """Without per-call support, a later model (a drafter) shares the exported w, and raises it when it needs more."""
+    monkeypatch.setattr(hpu_ext_ops, "_AUTO_WSCALE_EXPORTED", None)
+    monkeypatch.setattr(hpu_ext_ops, "_AUTO_WSCALE_EXPORTED_OPS", [])
     monkeypatch.setattr(hpu_ext_ops, "int4_moe_supports_fp8_weight_scale", lambda: False)
-    monkeypatch.setenv("PT_HPU_MOE_INT4_FP8_WSCALE", repr(2.0**-8))
-    op, _, _ = _pending_wna16_op(0.0039, monkeypatch)
-    assert hpu_ext_ops.finalize_int4_moe_fp8_weight_scale(torch.nn.ModuleList([op])) == 2.0**-8
-    op, _, _ = _pending_wna16_op(0.3, monkeypatch)  # 8 * 0.3 * 256 = 614 > 448: the exported value would saturate
-    with pytest.raises(ValueError, match="saturates FP8"):
-        hpu_ext_ops.finalize_int4_moe_fp8_weight_scale(torch.nn.ModuleList([op]))
+    monkeypatch.delenv("PT_HPU_MOE_INT4_FP8_WSCALE", raising=False)
+    main, (m13, m13_0), _ = _pending_wna16_op(0.03, monkeypatch)  # 2^-10
+    assert hpu_ext_ops.finalize_int4_moe_fp8_weight_scale(torch.nn.ModuleList([main])) == 2.0**-10
+    small, _, _ = _pending_wna16_op(0.0039, monkeypatch)  # fits under 2^-10: reuses it
+    assert hpu_ext_ops.finalize_int4_moe_fp8_weight_scale(torch.nn.ModuleList([small])) == 2.0**-10
+    big, (b13, b13_0), _ = _pending_wna16_op(0.0586, monkeypatch)  # needs 2^-9: raises it for everyone
+    assert hpu_ext_ops.finalize_int4_moe_fp8_weight_scale(torch.nn.ModuleList([big])) == 2.0**-9
+    assert os.environ["PT_HPU_MOE_INT4_FP8_WSCALE"] == repr(2.0**-9)
+    for op in (main, small, big):
+        assert op.fp8_weight_scale == 2.0**-9
+    torch.testing.assert_close(m13, m13_0 / 2.0**-9, atol=0, rtol=0)  # rescaled exactly, as if divided by 2^-9
+    torch.testing.assert_close(b13, b13_0 / 2.0**-9, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("w, per_call, expected", [(2.0**-9, True, 2.0**-9), (2.0**-9, False, None), (0.0, True, None)])
