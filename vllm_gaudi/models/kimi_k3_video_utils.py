@@ -15,10 +15,13 @@ mean-pools each chunk over time into one picture worth of tokens) and every chun
 Only the ``<|media_pad|>`` positions carry vision embeddings.
 """
 
-from collections.abc import Sequence
+import re
+from collections.abc import Callable, Sequence
+from typing import Any
 
 # Modality placeholder the chat parser inserts for a ``video_url`` content part. Like the image one it is ordinary text
-# (not a special token); the processor replaces it with the chunk blocks below.
+# (not a special token), so it must be tokenized on its own (``encode_with_placeholders``); the processor replaces it
+# with the chunk blocks below.
 K3_VIDEO_PLACEHOLDER = "<|kimi_video_placeholder|>"
 
 # Kimi-K3 ``media_proc_cfg`` fall-backs, used only when the checkpoint config lacks the key.
@@ -115,6 +118,94 @@ def build_video_prompt(
         raise ValueError("chunk_starts and tokens_per_chunk must have the same length")
     return "".join(f"{format_timestamp(start)}<|media_begin|>video<|media_content|>"
                    f"{media_token * tokens}<|media_end|>" for start, tokens in zip(chunk_starts, tokens_per_chunk))
+
+
+def encode_with_placeholders(
+    encode: Callable[[str, bool], list[int]],
+    text: str,
+    placeholders: Sequence[str],
+    add_special_tokens: bool = True,
+) -> list[int]:
+    """Token ids of ``text`` with every placeholder encoded on its own.
+
+    ``encode(text, add_special_tokens)`` is the tokenizer. The placeholders are ordinary text: encoded together with
+    the surrounding text, their first and last tokens can merge with a preceding space, a following newline or a
+    second placeholder, and the token-level match of the K3 processor then misses them. Same rule as vLLM's
+    ``encode_k3_text_prompt`` (image placeholder only): placeholders without special tokens, the text in between with
+    ``add_special_tokens``, empty text skipped.
+    """
+    if not placeholders:
+        return encode(text, add_special_tokens) if text else []
+    # Longest first, so that a placeholder that contains another one wins.
+    pattern = "|".join(re.escape(p) for p in sorted(set(placeholders), key=len, reverse=True))
+    token_ids: list[int] = []
+    placeholder_ids: dict[str, list[int]] = {}
+    # With a capturing group, the odd pieces are the placeholders.
+    for i, piece in enumerate(re.split(f"({pattern})", text)):
+        if i % 2:
+            if piece not in placeholder_ids:
+                placeholder_ids[piece] = encode(piece, False)
+            token_ids += placeholder_ids[piece]
+        elif piece:
+            token_ids += encode(piece, add_special_tokens)
+    return token_ids
+
+
+def _content_parts(message: Any) -> list[Any] | None:
+    content = message.get("content") if isinstance(message, dict) else None
+    return content if isinstance(content, list) else None
+
+
+def conversation_has_video(conversation: Sequence[Any]) -> bool:
+    """Whether a parsed chat conversation (``content_format="openai"``) has a ``{"type": "video"}`` content part."""
+    return any(
+        isinstance(part, dict) and part.get("type") == "video" for message in conversation
+        for part in (_content_parts(message) or ()))
+
+
+def replace_video_parts(conversation: Sequence[Any], part: dict[str, Any]) -> list[Any]:
+    """Copy of the conversation with every video content part replaced by a copy of ``part``; nothing is mutated."""
+    out = []
+    for message in conversation:
+        parts = _content_parts(message)
+        if parts is not None and any(isinstance(p, dict) and p.get("type") == "video" for p in parts):
+            message = dict(message)
+            message["content"] = [dict(part) if isinstance(p, dict) and p.get("type") == "video" else p for p in parts]
+        out.append(message)
+    return out
+
+
+def video_render_order(conversation: Sequence[Any], sort_messages: Callable[[list[Any]],
+                                                                            list[Any]]) -> list[int] | None:
+    """Indices of the video parts of a parsed conversation (in parse order) in the order ``sort_messages`` puts them.
+
+    ``sort_messages`` reorders messages (the K3 tool-result sort) and must keep unknown message keys. None when the
+    order does not change.
+    """
+    key = "_hpu_k3_message_index"
+    counts = [
+        sum(isinstance(part, dict) and part.get("type") == "video" for part in (_content_parts(message) or ()))
+        for message in conversation
+    ]
+    firsts = [sum(counts[:i]) for i in range(len(counts))]
+    tagged = [{**message, key: i} for i, message in enumerate(conversation)]
+    order = [firsts[m[key]] + k for m in sort_messages(tagged) for k in range(counts[m[key]])]
+    return None if order == sorted(order) else order
+
+
+def media_prompts_in_order(rendered: str, image_placeholder: str, video_marker: str) -> list[str]:
+    """The ``image_prompts`` of the K3 chat encoder for a conversation whose video parts became ``video_marker`` text.
+
+    ``rendered`` is that conversation rendered as text by the encoder without ``image_prompts``: image parts and image
+    placeholders in the text show as ``image_placeholder``, video parts as the marker, in the encoder's own walk order
+    (tool results re-sorted, reasoning, tool call arguments). Each becomes its placeholder, which the encoder then
+    emits as a token run of its own.
+    """
+    pattern = re.compile(f"{re.escape(video_marker)}|{re.escape(image_placeholder)}")
+    return [
+        K3_VIDEO_PLACEHOLDER if match.group(0) == video_marker else image_placeholder
+        for match in pattern.finditer(rendered)
+    ]
 
 
 def split_chunks_across_ranks(num_chunks: int, world_size: int) -> list[tuple[int, int]]:

@@ -780,6 +780,7 @@ def patched_fused_moe_forward(
     hidden_states: torch.Tensor,
     router_logits: torch.Tensor,
     input_ids: torch.Tensor | None = None,
+    shared_experts_input: torch.Tensor | None = None,
 ) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
     """Patched forward that avoids graph breaks from ForwardContext lookups
     and dynamo per-layer string guards.
@@ -798,8 +799,14 @@ def patched_fused_moe_forward(
     no longer takes a `layer` argument. The post-forward reduction sequence
     mirrors upstream MoERunner.forward so we stay in sync with the shared/
     fused output combination logic.
+
+    The signature must match upstream ``MoERunner.forward`` (the Kimi-K3 latent runner passes all four
+    arguments positionally). A caller that pre-applies the routed input transform passes the transformed
+    routed input as ``hidden_states`` and the original hidden states as ``shared_experts_input``, so the
+    transform is skipped then.
     """
-    hidden_states, shared_experts_input = self.apply_routed_input_transform(hidden_states)
+    if shared_experts_input is None:
+        hidden_states, shared_experts_input = self.apply_routed_input_transform(hidden_states)
     # Upstream _maybe_pad_hidden_states returns a 3-tuple: the (possibly padded)
     # hidden_states plus separate pre-transform and post-transform truncation
     # sizes (either may be None). Mirror MoERunner.forward, which keeps them

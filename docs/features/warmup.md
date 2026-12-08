@@ -180,7 +180,7 @@ VLLM_MULTIMODAL_RESOLUTIONS=1024x768,768x1024x2,864x480x1-20
 !!! warning
     A range warms **one full graph per item count**, per resolution. `864x480x1-20` compiles 20 graphs for that single resolution, and each additional ranged entry multiplies on top. A wide range (e.g. `1-50`) can make warm-up time and memory blow up fast — declare only the counts your traffic actually sends, not a broad span "just in case."
 
-The `width`/`height` given via `--limit-mm-per-prompt` (e.g. `--limit-mm-per-prompt '{"image": {"count": 1, "width": 1024, "height": 768}}'`) are unioned with `VLLM_MULTIMODAL_RESOLUTIONS`. Each resolution is built as a raw solid-color image and fed through the model's own processor (`smart_resize`/`navit_resize`/...), rather than a precomputed grid, so the compiled graph matches exactly what a real request at that resolution produces. This is supported for the `image` modality and for Kimi-K2.5/K2.6's `vision_chunk` modality. Kimi-K3 video input is currently off on HPU (Kimi-K3 serves images only); when it is on, `num_frames` also caps the default loader frame count, and a larger client `media_io_kwargs` value is accepted by the loader and the request is rejected if it exceeds the encoder cache budget.
+The `width`/`height` given via `--limit-mm-per-prompt` (e.g. `--limit-mm-per-prompt '{"image": {"count": 1, "width": 1024, "height": 768}}'`) are unioned with `VLLM_MULTIMODAL_RESOLUTIONS`. Each resolution is built as a raw solid-color image and fed through the model's own processor (`smart_resize`/`navit_resize`/...), rather than a precomputed grid, so the compiled graph matches exactly what a real request at that resolution produces. This is supported for the `image` modality and for Kimi-K2.5/K2.6's `vision_chunk` modality. For Kimi-K3 video, `num_frames` also caps the default loader frame count; a larger client `media_io_kwargs` value is accepted by the loader and the request is rejected if it exceeds the encoder cache budget.
 
 ```{.}
 INFO 07-27 23:22:27 hpu_model_runner.py:5890] Using explicit multimodal warmup resolutions (width, height, count[None=max|N=pin|(lo,hi)=range]): [(864, 480, None), (1024, 768, 2), (768, 1024, (1, 20))]
@@ -188,6 +188,8 @@ INFO 07-27 23:22:27 hpu_model_runner.py:5098] [Warmup][Graph/Multimodal(vision_c
 INFO 07-27 23:22:27 hpu_model_runner.py:5098] [Warmup][Graph/Multimodal(vision_chunk)][2/3] batch_size:1 seq_len:0 resolution:1024X768 free_mem:15.26 GiB
 INFO 07-27 23:22:27 hpu_model_runner.py:5098] [Warmup][Graph/Multimodal(vision_chunk)][3/3] batch_size:1 seq_len:0 resolution:768X1024 free_mem:15.26 GiB
 ```
+
+Videos are warmed at an exact shape too. When the `video` entry of `--limit-mm-per-prompt` sets `num_frames` (e.g. `--limit-mm-per-prompt '{"video": {"count": 1, "width": 864, "height": 480, "num_frames": 8}}'`), each explicit resolution is warmed with a solid-color video of exactly that width, height and frame count, built by the model's own dummy-video builder, so the warmed grid matches a real video of that shape. Without `num_frames`, and for the shapes guessed from the patch-count buckets, the video comes from the upstream dummy builder, which caps each axis at the model's largest size and the frames that fit in `max_model_len`.
 
 !!! note
     `VLLM_MULTIMODAL_RESOLUTIONS` only takes effect for native-resolution (non-batch-based) vision towers. Batch-based towers ignore it and warm up the standard batch-size buckets instead.

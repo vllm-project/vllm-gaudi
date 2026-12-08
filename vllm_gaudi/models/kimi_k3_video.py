@@ -9,7 +9,10 @@ How a ``video_url`` request flows through the patched model:
 
 1. The chat renderer decodes the video with the vLLM video loader (frames + metadata) and inserts
    ``<|kimi_video_placeholder|>`` into the prompt (``get_placeholder_str``). ``_K3_MEDIA_IO_DEFAULTS`` gets the loader
-   defaults (fps / frame cap) of ``kimi_k3_video_utils``.
+   defaults (fps / frame cap) of ``kimi_k3_video_utils``. The K3 processor matches placeholders on token ids only, and
+   the placeholder is ordinary text, so it is tokenized on its own: ``encode_k3_text_prompt_with_video`` for text
+   prompts (completions, dummy inputs), the ``image_prompts`` hook of the checkpoint chat encoder for chat video parts
+   (``_patch_renderer_chat``). The video items follow the renderer's tool-result sort (``_patch_renderer_video_order``).
 2. ``KimiK3VideoProcessor`` samples the frames at ``min(sample_fps, source fps)``, cuts them into chunks of
    ``temporal_merge_kernel_size`` (4) frames and runs the checkpoint image processor on ``video_chunk`` media, which
    gives one ``[t, h, w]`` grid per chunk. The placeholder is replaced by one timestamped media block per chunk.
@@ -46,9 +49,14 @@ from vllm_gaudi.models.kimi_k3_video_utils import (
     K3_VIDEO_PLACEHOLDER,
     build_video_prompt,
     chunk_patch_offsets,
+    conversation_has_video,
+    encode_with_placeholders,
+    media_prompts_in_order,
     plan_video_chunks,
     rank_row_counts,
+    replace_video_parts,
     split_chunks_across_ranks,
+    video_render_order,
 )
 
 # Names of the video keyword arguments of the model (see the module docstring).
@@ -71,6 +79,22 @@ def _split_video_item(item: Any) -> tuple[Any, Mapping[str, Any]]:
     if isinstance(item, tuple) and len(item) == 2:
         return item[0], item[1] or {}
     return item, {}
+
+
+def encode_k3_text_prompt_with_video(
+    tokenizer: Any,
+    text: str,
+    image_placeholder: str,
+    *,
+    add_special_tokens: bool = True,
+) -> list[int]:
+    """Replacement for vLLM's ``encode_k3_text_prompt`` that also encodes the video placeholder on its own."""
+    return encode_with_placeholders(
+        lambda piece, special: tokenizer.encode(piece, add_special_tokens=special),
+        text,
+        (image_placeholder, K3_VIDEO_PLACEHOLDER),
+        add_special_tokens,
+    )
 
 
 def video_chunk_plan(frames: Any, metadata: Mapping[str, Any], media_proc_cfg: Mapping[str, Any]):
@@ -133,10 +157,19 @@ def _make_classes():
             num_videos = mm_counts.get("video", 0)
             if not num_videos:
                 return data
-            overrides = mm_options.get("video") if mm_options else None
-            width = getattr(overrides, "width", None) or DUMMY_VIDEO_WIDTH
-            height = getattr(overrides, "height", None) or DUMMY_VIDEO_HEIGHT
-            num_frames = getattr(overrides, "num_frames", None) or DUMMY_VIDEO_NUM_FRAMES
+            data["video"] = self._get_dummy_videos(width=DUMMY_VIDEO_WIDTH,
+                                                   height=DUMMY_VIDEO_HEIGHT,
+                                                   num_frames=DUMMY_VIDEO_NUM_FRAMES,
+                                                   num_videos=num_videos,
+                                                   overrides=mm_options.get("video") if mm_options else None)
+            return data
+
+        def _get_dummy_videos(self, *, width, height, num_frames, num_videos, overrides=None):
+            # Each video carries the loader metadata the K3 parser requires. Overrides replace the size and frame
+            # count without capping. The HPU multimodal warmup calls this directly for an exact-shape video.
+            width = getattr(overrides, "width", None) or width
+            height = getattr(overrides, "height", None) or height
+            num_frames = getattr(overrides, "num_frames", None) or num_frames
             video = np.full((num_frames, height, width, 3), 255, dtype=np.uint8)
             metadata = {
                 "total_num_frames": num_frames,
@@ -146,13 +179,18 @@ def _make_classes():
                 "frames_indices": list(range(num_frames)),
                 "do_sample_frames": False,
             }
-            data["video"] = [(video, dict(metadata)) for _ in range(num_videos)]
-            return data
+            return [(video, dict(metadata)) for _ in range(num_videos)]
 
     class KimiK3VideoProcessor(KimiK3MultiModalProcessor):
 
         def _media_proc_cfg(self) -> Mapping[str, Any]:
             return self.info.image_processor.media_proc_cfg
+
+        def _encode_text_prompt(self, text: str) -> list[int]:
+            # Upstream encodes only the image placeholder on its own. Used for string prompts and for the dummy
+            # inputs (profiling, HPU multimodal warmup).
+            return encode_k3_text_prompt_with_video(self.info.get_tokenizer(), text,
+                                                    self.info.get_hf_config().image_placeholder)
 
         def _call_hf_processor(self, hf_data, hf_kwargs):
             hf_data = dict(hf_data)
@@ -399,10 +437,94 @@ def _patch_model_class(model_cls, amd_model) -> None:
     model_cls.embed_multimodal = embed_multimodal
 
 
+def _patch_renderer_chat(k3_renderer) -> None:
+    """Chat video parts through the ``image_prompts`` hook of the checkpoint's K3 chat encoder.
+
+    The encoder renders a ``{"type": "video"}`` part as text (``part["text"]``, which it lacks), and a placeholder put
+    in a text part would be joined with the neighbouring text and merge with it. Instead every video part becomes an
+    image part, whose prompt the encoder takes from ``image_prompts`` and tokenizes on its own; the list follows the
+    encoder's walk order and gives the video placeholder for the video parts. Conversations without video parts take
+    the unchanged path. ``KimiK3Renderer.__init__`` binds ``_apply_chat_template`` for the async path, so this must
+    run before the renderer is built.
+    """
+    import dataclasses
+    import functools
+    import uuid
+
+    renderer_cls = k3_renderer.KimiK3Renderer
+    orig_apply = renderer_cls._apply_chat_template
+    if getattr(orig_apply, _INSTALLED_FLAG, False):
+        return
+
+    @functools.wraps(orig_apply)
+    def _apply_chat_template(self, conversation, params):
+        if not conversation_has_video(conversation):
+            return orig_apply(self, conversation, params)
+        image_placeholder = self.model_config.hf_config.image_placeholder
+        # Unique per request, so that text of the request cannot pass for a video part.
+        marker = f"<|hpu_k3_video_{uuid.uuid4().hex}|>"
+        kwargs = params.get_apply_chat_template_kwargs()
+        k3_renderer._apply_k3_thinking_kwargs(kwargs, self._thinking_efforts)  # thinking decides the reasoning walk
+        kwargs.pop("image_prompts", None)
+        kwargs.pop("tools", None)  # rendered as plain text, consumes no prompt
+        kwargs["tokenize"] = False
+        probe = replace_video_parts(conversation, dict(type="text", text=marker))
+        rendered = self.get_tokenizer().apply_chat_template(probe, **kwargs)
+        chat_kwargs = dict(params.chat_template_kwargs)
+        chat_kwargs["image_prompts"] = media_prompts_in_order(rendered, image_placeholder, marker)
+        params = dataclasses.replace(params, chat_template_kwargs=chat_kwargs)
+        return orig_apply(self, replace_video_parts(conversation, {"type": "image"}), params)
+
+    setattr(_apply_chat_template, _INSTALLED_FLAG, True)
+    renderer_cls._apply_chat_template = _apply_chat_template
+
+
+def _patch_renderer_video_order(k3_renderer) -> None:
+    """Puts the video items and UUIDs of a K3 chat request in the order of their placeholders.
+
+    ``render_messages`` and ``render_messages_async`` sort tool results into ``tool_calls`` order
+    (``_normalize_k3_tool_messages``) after parsing, but the parser collects media in request order, and the i-th
+    placeholder of a modality gets the i-th item. Both parse functions, looked up by the renderer at call time, are
+    wrapped to give the video items the same sort; requests without video items are unchanged.
+    """
+    import functools
+
+    orig_parse = k3_renderer.parse_chat_messages
+    orig_parse_async = k3_renderer.parse_chat_messages_async
+    if getattr(orig_parse, _INSTALLED_FLAG, False):
+        return
+
+    def reorder(conversation, mm_data, mm_uuids):
+        videos = (mm_data or {}).get("video")
+        if not isinstance(videos, list):
+            return conversation, mm_data, mm_uuids
+        order = video_render_order(conversation, k3_renderer._normalize_k3_tool_messages)
+        if order is None or len(order) != len(videos):
+            return conversation, mm_data, mm_uuids
+        mm_data = {**mm_data, "video": [videos[i] for i in order]}
+        uuids = (mm_uuids or {}).get("video")
+        if isinstance(uuids, list) and len(uuids) == len(order):
+            mm_uuids = {**mm_uuids, "video": [uuids[i] for i in order]}
+        return conversation, mm_data, mm_uuids
+
+    @functools.wraps(orig_parse)
+    def parse_chat_messages(*args, **kwargs):
+        return reorder(*orig_parse(*args, **kwargs))
+
+    @functools.wraps(orig_parse_async)
+    async def parse_chat_messages_async(*args, **kwargs):
+        return reorder(*await orig_parse_async(*args, **kwargs))
+
+    setattr(parse_chat_messages, _INSTALLED_FLAG, True)
+    k3_renderer.parse_chat_messages = parse_chat_messages
+    k3_renderer.parse_chat_messages_async = parse_chat_messages_async
+
+
 def install_kimi_k3_video() -> None:
     """Add the ``video`` modality to ``vllm.models.kimi_k3.amd.model.KimiK3ForConditionalGeneration`` (K3 only).
 
-    Raises on any problem; ``patches._patch_kimi_k3_arch`` then records the k3_arch patch as failed.
+    Also hooks the K3 renderer of the process. Raises on any problem; ``patches._patch_kimi_k3_arch`` then records the
+    k3_arch patch as failed.
     """
     import vllm.models.kimi_k3.amd.model as amd_model
     import vllm.renderers.kimi_k3 as k3_renderer
@@ -420,6 +542,10 @@ def install_kimi_k3_video() -> None:
         "num_frames": K3_VIDEO_LOADER_MAX_FRAMES,
         "fps": K3_VIDEO_LOADER_FPS,
     })
+    # Completions with media: KimiK3Renderer._tokenize_prompt looks the function up by name at call time.
+    k3_renderer.encode_k3_text_prompt = encode_k3_text_prompt_with_video
+    _patch_renderer_chat(k3_renderer)
+    _patch_renderer_video_order(k3_renderer)
     setattr(model_cls, _INSTALLED_FLAG, True)
 
 
@@ -437,12 +563,12 @@ def limit_video_loader_frames(model_config) -> None:
 
 
 def log_video_settings() -> None:
-    """Logs the video input settings when ``install_kimi_k3_video`` has installed the modality, else that it is off."""
+    """Logs the video input settings, or that video input is off when ``install_kimi_k3_video`` has not run."""
     import vllm.models.kimi_k3.amd.model as amd_model
     import vllm.renderers.kimi_k3 as k3_renderer
     if getattr(amd_model.KimiK3ForConditionalGeneration, _INSTALLED_FLAG, False):
         logger.info("Kimi-K3 video input enabled (loader fps=%s, max frames=%s, %s=%d)", K3_VIDEO_LOADER_FPS,
                     k3_renderer._K3_MEDIA_IO_DEFAULTS["video"]["num_frames"], ENV_VIT_DP, int(_vit_dp_requested()))
     else:
-        logger.warning("Kimi-K3 video input is off on HPU until it is ported to vLLM PR #69584 (token-level "
-                       "placeholders); Kimi-K3 serves images only.")
+        logger.warning("Kimi-K3 video input is off: the video patch is not installed (see the failed Kimi-K3 "
+                       "patches); Kimi-K3 serves images only.")
