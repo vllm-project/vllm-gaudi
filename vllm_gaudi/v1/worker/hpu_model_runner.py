@@ -3350,6 +3350,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         seg = torch.zeros(target_bs, target_seq, dtype=torch.int32, device='cpu')
         found = False
         for batch_row, req_id in enumerate(req_ids):
+            if req_id == DP_DUMMY_PREFILL_REQ_ID:
+                # DP dummy row: no request, no images; its row stays 0.
+                continue
             req_state = self.requests[req_id]
             num_computed_tokens = req_state.num_computed_tokens
             for k, mm_feature in enumerate(req_state.mm_features, start=1):
