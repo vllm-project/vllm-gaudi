@@ -7891,6 +7891,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             user_max_count = mm_options.count if mm_options and hasattr(mm_options, 'count') else 1
             if user_max_count is None:
                 user_max_count = 999  # vllm#69098: an entry without a count (was 999), as get_limit_per_prompt reads it
+            # A limit of 0, the modality's own or the 'image'/'video' entry it falls back to, leaves no item to warm.
+            if max_items == 0 or user_max_count == 0:
+                continue
 
             # Count graphs as we go (one per item count per resolution) and warn
             # once when the running total crosses the threshold. Wide count
