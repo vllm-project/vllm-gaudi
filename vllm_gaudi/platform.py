@@ -325,14 +325,11 @@ class HpuPlatform(Platform):
 
         if get_config().VLLM_CONTIGUOUS_PA:
             logger.warning("Using Contiguous PA, disabling prefix caching")
-            vllm_config.cache_config.enable_prefix_caching = False
-            if vllm_config.model_config.is_hybrid:
-                # The model config hooks ran with prefix caching on and sized
-                # Mamba blocks for it; without it vLLM keeps one per sequence.
-                vllm_config.cache_config.mamba_block_size = vllm_config.model_config.max_model_len
+            cls._disable_prefix_caching(vllm_config)
             if vllm_config.model_config.get_sliding_window():
                 logger.info("Contiguous paged attention is enabled; sliding-window layers "
                             "will use indexed KV-cache fetches.")
+        cls._maybe_disable_partial_prefill_for_pooling(vllm_config)
 
         if (vllm_config.model_config is not None and vllm_config.model_config.is_hybrid):
             logger.debug(
@@ -378,6 +375,43 @@ class HpuPlatform(Platform):
         cls._reject_unsupported_engine_features(vllm_config)
 
         cls._maybe_disable_chunked_mm_input(vllm_config)
+
+    @staticmethod
+    def _disable_prefix_caching(vllm_config: VllmConfig) -> None:
+        vllm_config.cache_config.enable_prefix_caching = False
+        if vllm_config.model_config.is_hybrid:
+            # The model config hooks ran with prefix caching on and sized
+            # Mamba blocks for it; without it vLLM keeps one per sequence.
+            vllm_config.cache_config.mamba_block_size = vllm_config.model_config.max_model_len
+
+    @classmethod
+    def _maybe_disable_partial_prefill_for_pooling(cls, vllm_config: VllmConfig) -> None:
+        """Schedule every pooling prompt whole, in a single step.
+
+        The HPU pooling path (HPUModelRunner._prepare_inputs_for_pooling) runs
+        each prompt as one context-free forward and pools its output, so it
+        cannot take a prefix-cache hit or a chunked-prefill slice. As upstream
+        does for encoder-decoder models, turn off both features and give the
+        scheduler a budget that fits the longest prompt.
+        """
+        model_config = vllm_config.model_config
+        # model_config may be None in tests; getattr then yields the default.
+        if getattr(model_config, "pooler_config", None) is None:
+            return
+        cache_config = vllm_config.cache_config
+        scheduler_config = vllm_config.scheduler_config
+        if cache_config.enable_prefix_caching or scheduler_config.enable_chunked_prefill:
+            logger.warning("[HPU] Pooling models do not support prefix caching or chunked prefill; "
+                           "disabling both.")
+        if cache_config.enable_prefix_caching:
+            cls._disable_prefix_caching(vllm_config)
+        scheduler_config.enable_chunked_prefill = False
+        scheduler_config.long_prefill_token_threshold = 0
+        if scheduler_config.max_num_batched_tokens < model_config.max_model_len:
+            logger.warning(
+                "[HPU] Raising max_num_batched_tokens from %d to max_model_len (%d) so that pooling "
+                "prompts are scheduled whole.", scheduler_config.max_num_batched_tokens, model_config.max_model_len)
+            scheduler_config.max_num_batched_tokens = model_config.max_model_len
 
     @classmethod
     def _maybe_use_hpu_scheduler(cls, vllm_config: VllmConfig) -> None:

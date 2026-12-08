@@ -5503,11 +5503,18 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         num_computed_tokens_cpu = self.input_batch.num_computed_tokens_cpu
         num_reqs = self.input_batch.num_reqs
+        new_reqs = {req.req_id: req for req in scheduler_output.scheduled_new_reqs}
 
         # Collect token ids and scheduled lengths
         for idx, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
             seq_num_scheduled = scheduler_output.num_scheduled_tokens[req_id]
-            scheduled_req = scheduler_output.scheduled_new_reqs[idx]
+            scheduled_req = new_reqs.get(req_id)
+            # Each prompt runs as one context-free forward (see
+            # HpuPlatform._maybe_disable_partial_prefill_for_pooling).
+            if (scheduled_req is None or num_computed_tokens_cpu[idx] != 0
+                    or seq_num_scheduled != len(scheduled_req.prompt_token_ids)):
+                raise RuntimeError(f"HPU pooling needs request {req_id} scheduled whole in one step, "
+                                   "without prefix caching or chunked prefill.")
             token_ids = torch.as_tensor(scheduled_req.prompt_token_ids, dtype=torch.long).flatten()
 
             pooling_params = scheduled_req.pooling_params
