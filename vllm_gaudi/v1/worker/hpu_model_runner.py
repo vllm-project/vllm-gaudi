@@ -1452,6 +1452,10 @@ def round_up(value: int, k: int):
     return (value + k - 1) // k * k
 
 
+# Request id of the dummy prefills a DP rank runs to match the other ranks' prefill batches.
+DP_DUMMY_PREFILL_REQ_ID = str(-1)
+
+
 def get_dp_padding(num_tokens: int, dp_size: int, dp_rank: int) -> int:
     if dp_size == 1:
         return 0
@@ -3738,9 +3742,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             cl = int(context_lens[b_idx])
             qsl = int(query_lens[b_idx])
 
-            req = self.requests[req_id]
-            assert req.mrope_positions is not None
-            mp = req.mrope_positions
+            if req_id == DP_DUMMY_PREFILL_REQ_ID:
+                # DP padding row: no request behind it, so text-only positions (same on all axes).
+                mp = torch.arange(cl + qsl, dtype=torch.int32).expand(3, -1)
+            else:
+                req = self.requests[req_id]
+                assert req.mrope_positions is not None
+                mp = req.mrope_positions
 
             mp_total = int(mp.size(1))
             remain = max(0, mp_total - cl)
@@ -4305,7 +4313,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                 logits_requests=[logits_requests])
 
     def _create_dummy_prefill_batch_contents(self, num_prefills: int) -> list[PrefillInputData]:
-        req_id = str(-1)
+        req_id = DP_DUMMY_PREFILL_REQ_ID
         context_len = 127 if has_kv_transfer_group() else 0
         query_len = 1 if has_kv_transfer_group() else 128
         prompt_tokens = 128
