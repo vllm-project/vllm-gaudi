@@ -1605,6 +1605,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # Override settings when profiling a single prefill/decode
         # We can do such barbaric changes because we close vllm after the profiling
         prompt_profile_cfg, decode_profile_cfg = self._read_profiling_cfg()
+        self._profile_bs = max((cfg[0] for cfg in (prompt_profile_cfg, decode_profile_cfg) if cfg), default=0)
         # Save original max_num_seqs before profiling inflates it.
         # Compact GDN allocation must use the real serving limit, not
         # the inflated profiling value (which equals max_model_len).
@@ -7495,7 +7496,39 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             raise
         self.execute_model(cleanup, warmup_mode=True)
 
+    def _check_profile_shape(self, prompt_cfg, decode_cfg):
+        # The exact shape skips the limits of generated buckets, so a typo could
+        # end in an OOM, a block-table overflow or a silently different shape.
+        # Check the per-request limits that _prepare_dummy_scenario relies on.
+        if prompt_cfg:
+            bs, query, ctx = prompt_cfg
+            if self.use_merged_prefill:
+                # Same as ctx_not_over_max_ctx_for_merged_prefill in bucketing.
+                n = self.bucketing_manager.max_num_prefill_seqs
+                max_ctx = n * ((self.max_model_len - query // n) // self.block_size)
+                limit = f"ctx_blocks <= {max_ctx}"
+            else:
+                # A longer prompt would be cut in _prepare_dummy_scenario.
+                max_ctx = (self.max_model_len - query) // self.block_size
+                limit = f"query_len + ctx_blocks * {self.block_size} <= {self.max_model_len}"
+            if bs < 1 or query < 1 or not 0 <= ctx <= max_ctx:
+                raise ValueError(f"VLLM_PROFILE_PROMPT {bs},{query},{ctx}: needs bs >= 1, query_len >= 1 and {limit}")
+        if decode_cfg:
+            bs, _, blocks = decode_cfg
+            if self.use_contiguous_pa:
+                # Blocks count up to the highest block id, so the KV pool is the limit.
+                min_blocks, max_blocks = 1, self.bucketing_manager.num_hpu_blocks
+                limit = "KV pool"
+            else:
+                # Block references per request; prefix sharing can exceed the pool.
+                min_blocks, max_blocks = bs, bs * math.ceil(self.max_model_len / self.attn_block_size)
+                limit = "bs * ceil(max_model_len / block_size)"
+            if bs < 1 or not min_blocks <= blocks <= max_blocks:
+                raise ValueError(f"VLLM_PROFILE_DECODE {bs},{blocks}: needs bs >= 1 and "
+                                 f"{min_blocks} <= num_blocks <= {max_blocks} ({limit})")
+
     def _generate_profiling(self, prompt_cfg, decode_cfg):
+        self._check_profile_shape(prompt_cfg, decode_cfg)
         steps = 3
         profiler = setup_profiler(warmup=steps - 1, active=1)
         if prompt_cfg:
@@ -7525,6 +7558,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         return None
 
     def _read_profiling_cfg(self):
+        # Profiling stops the server after one step. Without developer mode,
+        # ignore the profiling variables, unchecked, and serve as usual.
+        if not get_config().VLLM_DEVELOPER_MODE:
+            names = [n for n in ('VLLM_PROFILE_PROMPT', 'VLLM_PROFILE_DECODE', 'VLLM_PT_PROFILE') if os.environ.get(n)]
+            if names:
+                logger.warning_once(f"{', '.join(names)} ignored: profiling needs VLLM_DEVELOPER_MODE=1")
+            return None, None
         prompt_cfg = self._parse_profile_cfg(os.environ.get('VLLM_PROFILE_PROMPT', None))
         decode_cfg = self._parse_profile_cfg(os.environ.get('VLLM_PROFILE_DECODE', None))
         # Only the first two decode values are used, so a third one would be
@@ -8459,12 +8499,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # Profiling may request more sequences than max_num_seqs
         # (e.g. VLLM_PROFILE_DECODE=16,64 with max_num_seqs=1).
         # Ensure GDN compact tensors and free-list are large enough.
-        profile_bs = self._original_max_num_seqs
-        for env_key in ("VLLM_PROFILE_PROMPT", "VLLM_PROFILE_DECODE"):
-            cfg = os.environ.get(env_key)
-            if cfg:
-                profile_bs = max(profile_bs, int(cfg.split(",")[0]))
-        self._gdn_max_reqs = max(self._original_max_num_seqs, profile_bs)
+        self._gdn_max_reqs = max(self._original_max_num_seqs, self._profile_bs)
 
         # Mamba/GDN state tensors, keyed by (spec, position within the group).
         # Before vLLM #51718 a KVCacheTensor.shared_by listed at most one layer

@@ -4,6 +4,9 @@ This method provides basic CPU and HPU profiling information, such as timeline a
 
 ## Executing Profiling
 
+Profiling runs only with `VLLM_DEVELOPER_MODE=1`. Without it, `VLLM_PT_PROFILE`, `VLLM_PROFILE_PROMPT` and
+`VLLM_PROFILE_DECODE` are ignored and the server starts as usual.
+
 To execute the profiling, follow these steps:
 
 1. Define the profiling scope using the following format:
@@ -37,12 +40,16 @@ To execute the profiling, follow these steps:
     `<num_blocks>` is the total block count across the batch, in kernel block
     units, i.e. `batch_size * ceil(context / block_size)`. The equivalent of the
     example above is `VLLM_PROFILE_DECODE=256,2048`. Set only one of the two
-    variables. When either is set, `VLLM_PT_PROFILE` is ignored.
+    variables. When either is set, `VLLM_PT_PROFILE` is ignored. The shape is
+    checked before profiling: a prompt must fit `max_model_len`, and decode
+    blocks must fit `batch_size * ceil(max_model_len / block_size)` (with
+    contiguous PA: the KV cache). Otherwise the run stops with an error that
+    names the limit.
 
 2. Run the inference command with the appropriate profiling flag, as in the following example.
 
     ```bash
-    VLLM_PT_PROFILE=decode_256_2048_t python3 -m vllm.entrypoints.openai.api_server \
+    VLLM_DEVELOPER_MODE=1 VLLM_PT_PROFILE=decode_256_2048_t python3 -m vllm.entrypoints.openai.api_server \
       --port 8080 \
       --model "facebook/opt-125m" \
       --tensor-parallel-size 1 \
@@ -75,7 +82,7 @@ To gain more detailed insights into device-level behavior, such as fused graph s
 3. Run the profiling with enhanced configuration. The following example uses decode profiling with detailed traces.
 
     ```
-    HABANA_PROFILE_WRITE_HLTV=1 HABANA_PROFILE=1 VLLM_PT_PROFILE=decode_256_512_t \
+    HABANA_PROFILE_WRITE_HLTV=1 HABANA_PROFILE=1 VLLM_DEVELOPER_MODE=1 VLLM_PT_PROFILE=decode_256_512_t \
       python3 -m vllm.entrypoints.openai.api_server \
       --port 8080 \
       --model "facebook/opt-125m" \
