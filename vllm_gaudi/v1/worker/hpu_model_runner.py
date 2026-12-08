@@ -1613,7 +1613,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             self.scheduler_config.max_num_seqs = self.max_model_len
             if prompt_profile_cfg:
                 self.scheduler_config.max_num_batched_tokens = prompt_profile_cfg[0] * prompt_profile_cfg[1]
-            if decode_profile_cfg:
+            elif decode_profile_cfg:
                 # Decode bucket ranges are derived from max_num_seqs, so the
                 # inflated value above would round the requested batch and block
                 # count up to a much coarser bucket. Pin it to the request.
@@ -7527,6 +7527,16 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
     def _read_profiling_cfg(self):
         prompt_cfg = self._parse_profile_cfg(os.environ.get('VLLM_PROFILE_PROMPT', None))
         decode_cfg = self._parse_profile_cfg(os.environ.get('VLLM_PROFILE_DECODE', None))
+        # Only the first two decode values are used, so a third one would be
+        # silently dropped and the block count taken from the wrong position.
+        assert prompt_cfg is None or len(prompt_cfg) == 3, \
+            "VLLM_PROFILE_PROMPT expects '<bs>,<query_len>,<ctx_blocks>'"
+        assert decode_cfg is None or len(decode_cfg) == 2, \
+            "VLLM_PROFILE_DECODE expects '<bs>,<num_blocks>'"
+        # Both phases would share one dummy step. Its prompt + decode tokens do
+        # not fit max_num_batched_tokens, which __init__ sets to the prompt tokens.
+        assert not (prompt_cfg and decode_cfg), \
+            "Set only one of VLLM_PROFILE_PROMPT and VLLM_PROFILE_DECODE"
         legacy_cfg = self._parse_legacy_profile_cfg(os.environ.get('VLLM_PT_PROFILE', None))
         if legacy_cfg and not (prompt_cfg or decode_cfg):
             phase, bs, seq_or_blocks, use_graphs = legacy_cfg
