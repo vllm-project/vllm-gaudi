@@ -4,13 +4,18 @@
 The K3 processor matches placeholders on token ids only. The video placeholder is ordinary text, so it must be
 encoded on its own; encoded with its neighbours it merges with a preceding space, a following newline or a second
 placeholder. The Kimi-K2.6 tokenizer has the same ``tiktoken.model`` (same sha256) and pre-tokenizer as Kimi-K3, and
-the placeholders are not special tokens in either, so it is used here. Skipped when it is not available offline.
+the placeholders are not special tokens in either, so it is used here. Skipped when it can be neither found in the
+Hugging Face cache nor downloaded.
 """
 import numpy as np
 import pytest
 from PIL import Image
 
 TOKENIZER_ID = "moonshotai/Kimi-K2.6"
+TOKENIZER_REV = "7eb5002f6aadc958aed6a9177b7ed26bb94011bb"
+TOKENIZER_FILES = [
+    "tokenizer_config.json", "tiktoken.model", "tokenization_kimi.py", "tool_declaration_ts.py", "config.json"
+]
 VIDEO_PH, IMAGE_PH = "<|kimi_video_placeholder|>", "<|kimi_image_placeholder|>"
 # Ids of the video placeholder encoded alone with the Kimi-K3 tiktoken.model.
 VIDEO_PH_IDS = [27, 91, 74, 30223, 37336, 114136, 91, 29]
@@ -26,13 +31,9 @@ K3_MEDIA_PROC_CFG = {"temporal_merge_kernel_size": 4, "sample_fps": 8.0}
 
 
 @pytest.fixture(scope="module")
-def tokenizer():
+def tokenizer(pinned_remote_tokenizer):
     pytest.importorskip("tiktoken")
-    from transformers import AutoTokenizer
-    try:
-        return AutoTokenizer.from_pretrained(TOKENIZER_ID, trust_remote_code=True, local_files_only=True)
-    except (OSError, ValueError) as e:
-        pytest.skip(f"{TOKENIZER_ID} tokenizer is not available offline: {e}")
+    return pinned_remote_tokenizer(TOKENIZER_ID, TOKENIZER_REV, TOKENIZER_FILES)
 
 
 def _count(ids, sub):
