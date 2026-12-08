@@ -8,8 +8,8 @@ from vllm_gaudi.extension.runtime import clear_config, finalize_config, get_conf
 
 # Values that a real boot derives from the installed Habana stack (device,
 # plugin build, engine version) are injected through get_config(**overrides) —
-# the seam get_config already exposes — so the guard logic can be exercised
-# without the Habana stack installed. The flag under test,
+# the seam get_config already exposes — so the overrides remove the dependency
+# on device and build detection. The flag under test,
 # PT_HPU_EAGER_PIPELINE_ENABLE, flows through the real parse surface: it is
 # read from os.environ at finalize time, exactly as at boot.
 
@@ -56,7 +56,7 @@ def test_finalize_warns_but_boots_with_developer_mode(monkeypatch):
     # The opt-out: VLLM_DEVELOPER_MODE downgrades the guard's refusal to a
     # warning, so developer boots keep working while the boot log still names
     # the knob and the issue.
-    warnings = []
+    warnings: list[str] = []
     monkeypatch.setattr(logger(), 'warning', warnings.append)
     config = _finalize_boot(monkeypatch, bridge_mode='eager', VLLM_DEVELOPER_MODE='1', PT_HPU_EAGER_PIPELINE_ENABLE='0')
     assert config is not None
