@@ -4365,7 +4365,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                   num_scheduled_tokens,
                                   context_lens,
                                   block_table_cpu_tensor,
-                                  scheduler_output=None) -> DecodeInputData:
+                                  scheduler_output=None,
+                                  dp_dummy=False) -> DecodeInputData:
 
         decode_block_size = self.attn_block_size
 
@@ -4626,7 +4627,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     mamba_block_size
                 )
 
-            req_indices = list(range(num_decodes))
+            # A DP dummy decode has no request: input batch row 0 is a real one, so it takes the pad state slots.
+            req_indices = [] if dp_dummy else list(range(num_decodes))
             spec_window_cols = None
             if self._mamba_spec_decode and self.use_prefix_caching and scheduler_output is not None:
                 # The conv window is read from the first slot of the previous
@@ -4637,9 +4639,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 store_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices, spec_window_cols[1],
                                                                         padded_batch_size, self._mamba_spec_group_ids)
             elif self.use_prefix_caching:
-                load_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices, block_idx_last_computed_token_cpu,
+                num_real = len(req_indices)
+                load_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices,
+                                                                       block_idx_last_computed_token_cpu[:num_real],
                                                                        padded_batch_size)
-                store_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices, block_idx_last_scheduled_token_cpu,
+                store_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices,
+                                                                        block_idx_last_scheduled_token_cpu[:num_real],
                                                                         padded_batch_size)
             else:
                 zeros = [0] * len(req_indices)
@@ -4826,8 +4831,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         num_dummy_scheduled_tokens = [1]
         context_lens = np.array([128])
         block_table_cpu_tensor = torch.zeros([self._dummy_num_blocks], dtype=torch.int32).reshape(1, -1)
-        return self._create_decode_input_data(num_dummy_decodes, num_dummy_scheduled_tokens, context_lens,
-                                              block_table_cpu_tensor)
+        return self._create_decode_input_data(num_dummy_decodes,
+                                              num_dummy_scheduled_tokens,
+                                              context_lens,
+                                              block_table_cpu_tensor,
+                                              dp_dummy=True)
 
     def _get_cumsum_and_arange(
         self,
