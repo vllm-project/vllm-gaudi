@@ -171,6 +171,7 @@ def _fake_vllm_config(*,
         kv_transfer_config=kv_transfer,
         cache_config=SimpleNamespace(enable_prefix_caching=prefix_caching),
         speculative_config=spec,
+        scheduler_config=SimpleNamespace(async_scheduling=False),
     )
 
 
