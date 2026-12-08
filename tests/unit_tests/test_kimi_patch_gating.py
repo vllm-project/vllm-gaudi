@@ -79,6 +79,15 @@ def test_delegation_patch_is_recorded_as_installed(patches):
     assert not patches._KIMI_PATCHES_FAILED
 
 
+def test_k3_video_patch_installs_the_video_modality(patches, monkeypatch):
+    calls = []
+    video = types.ModuleType("vllm_gaudi.models.kimi_k3_video")
+    video.install_kimi_k3_video = lambda: calls.append("install")
+    monkeypatch.setitem(sys.modules, "vllm_gaudi.models.kimi_k3_video", video)
+    patches._patch_kimi_k3_video()
+    assert calls == ["install"]
+
+
 def test_upstream_runner_classes_get_no_getattr(patches):
     base, latent = patches.test_classes
 
