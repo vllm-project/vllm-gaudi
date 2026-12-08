@@ -4088,8 +4088,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             query_start_loc_p_cpu[1:] = torch.cumsum(torch.tensor(query_lens, dtype=torch.int32), dim=0)
 
             num_computed_tokens_p_cpu = torch.zeros(len(contents.req_ids), dtype=torch.int32)
+            # DP padding rows have no request: like the rows past len(req_ids) they get no initial state and the pad
+            # state slots. They only come after the real rows (a dummy batch holds nothing else).
+            mamba_req_ids = [req_id for req_id in contents.req_ids if req_id != DP_DUMMY_PREFILL_REQ_ID]
+            assert mamba_req_ids == contents.req_ids[:len(mamba_req_ids)]
 
-            for i, req_id in enumerate(contents.req_ids):
+            for i, req_id in enumerate(mamba_req_ids):
                 req_idx = self.input_batch.req_id_to_index[req_id]
                 # Get num_computed_tokens for this specific request
                 num_computed_tokens_p_cpu[i] = self.input_batch.num_computed_tokens_cpu[req_idx]
@@ -4128,11 +4132,14 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     mamba_block_size
                 )
 
-            req_indices = [self.input_batch.req_id_to_index[req_id] for req_id in contents.req_ids]
+            req_indices = [self.input_batch.req_id_to_index[req_id] for req_id in mamba_req_ids]
             if self.use_prefix_caching:
-                load_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices, block_idx_last_computed_token_cpu,
+                num_real = len(req_indices)
+                load_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices,
+                                                                       block_idx_last_computed_token_cpu[:num_real],
                                                                        target_bs)
-                store_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices, block_idx_last_scheduled_token_cpu,
+                store_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices,
+                                                                        block_idx_last_scheduled_token_cpu[:num_real],
                                                                         target_bs)
             else:
                 zeros = [0] * len(req_indices)
@@ -4144,7 +4151,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 assert mamba_block_size % self.mamba_chunk_size == 0
                 # GDN never reads the chunk-to-block mapping built below, so it may
                 # resume off the chunk grid, e.g. where the encoder cap stopped.
-                if self._mamba_reads_chunk_grid:
+                if self._mamba_reads_chunk_grid and req_indices:
                     assert context_lens[0] % self.mamba_chunk_size == 0
 
                 chunk_stride = mamba_block_size // self.mamba_chunk_size
@@ -4165,10 +4172,14 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     block_table_cpu_tensor = self.input_batch.block_table[group_idx].get_cpu_tensor()
                     first = block_idx_first_scheduled_token_cpu[0]
                     last = block_idx_last_scheduled_token_cpu[0]
-                    blocks_caching_range = block_table_cpu_tensor[req_indices[0], first:last + 1].clone()
+                    if not req_indices:
+                        # DP padding row: caches no blocks, so the ranges below stay all pad.
+                        blocks_caching_range = block_table_cpu_tensor.new_empty(0)
+                    else:
+                        blocks_caching_range = block_table_cpu_tensor[req_indices[0], first:last + 1].clone()
+                        if self._mamba_spec_decode and is_mamba_group(self.kv_cache_config.kv_cache_groups[group_idx]):
+                            self._drop_stale_mamba_blocks(blocks_caching_range, group_idx, req_indices[0], int(first))
                     n_blocks = blocks_caching_range.shape[0]
-                    if self._mamba_spec_decode and is_mamba_group(self.kv_cache_config.kv_cache_groups[group_idx]):
-                        self._drop_stale_mamba_blocks(blocks_caching_range, group_idx, req_indices[0], int(first))
 
                     # Compute scheduled-chunk index for each block's last chunk;
                     # clamp so partial last block maps to the last physical chunk.
