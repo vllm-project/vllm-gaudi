@@ -598,6 +598,13 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
         if value is not None:
             value = value.view(-1, self.num_kv_heads, self.head_size)
         slot_mapping = attn_metadata.slot_mapping.flatten() if attn_metadata.slot_mapping is not None else None
+        # With window-sized KV storage (issue #1832) the sliding layers live
+        # in their own KV cache group and write through its window-sized
+        # block table, so their write slots differ from the full-attention
+        # group's slot mapping. The read side already gathers window_block_list
+        # for sliding layers; this routes only the KV write slots.
+        if self.sliding_window is not None and getattr(attn_metadata, 'window_slot_mapping', None) is not None:
+            slot_mapping = attn_metadata.window_slot_mapping.flatten()
         key_cache = None
         value_cache = None
         k_scales = None

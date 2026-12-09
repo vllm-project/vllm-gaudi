@@ -76,7 +76,7 @@ from vllm_gaudi.v1.attention.backends.hpu_attn import HPUAttentionMetadataV1
 from vllm_gaudi.v1.sample import hpu_rejection_sampler
 from vllm.v1.attention.backends.utils import create_fast_prefill_custom_backend
 from vllm.v1.core.kv_cache_utils import is_mamba_group
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -194,6 +194,50 @@ def _is_encoder_only_group(group: KVCacheGroup) -> bool:
 
 def _is_full_attn_group(group: KVCacheGroup) -> bool:
     return issubclass(group.manager_cls, FullAttentionManager) and not _is_encoder_only_group(group)
+
+
+def _is_sliding_attn_group(group: KVCacheGroup) -> bool:
+    return issubclass(group.manager_cls, SlidingWindowManager)
+
+
+def _trim_trailing_null_blocks(rows: list[int]) -> list[int]:
+    """Drop never-used columns from a sliding block-table row.
+
+    Retained sliding-window blocks fill columns 0..L-1 in order (freed
+    blocks are popped from the front of the manager's block list), and
+    column values are engine block ids with 0 reserved for the null block,
+    so trailing zeros are never-used columns.
+    """
+    end = len(rows)
+    while end > 0 and rows[end - 1] == 0:
+        end -= 1
+    return rows[:end]
+
+
+def sliding_window_slot_ids(rows: list[int],
+                            positions: list[int],
+                            block_size: int,
+                            chunk_end: int,
+                            pad_slot_id: int = -1) -> list[int]:
+    """Slot ids of `positions` in a window-sized sliding block table.
+
+    `rows` is the request's retained sliding-window block table, tail-aligned
+    with the absolute token grid: row `i` covers absolute block `first_kept +
+    i`, where `first_kept = ceil(chunk_end / block_size) - len(rows)` and
+    `chunk_end` is one past the last token scheduled for this step. Positions
+    whose absolute block is outside the retained rows map to `pad_slot_id`.
+    """
+    if not rows:
+        return [pad_slot_id] * len(positions)
+    first_kept = cdiv(chunk_end, block_size) - len(rows)
+    slots = []
+    for pos in positions:
+        row = pos // block_size - first_kept
+        if 0 <= row < len(rows):
+            slots.append(rows[row] * block_size + pos % block_size)
+        else:
+            slots.append(pad_slot_id)
+    return slots
 
 
 def mamba_reads_chunk_grid(kv_cache_config: KVCacheConfig) -> bool:
@@ -776,6 +820,7 @@ class BatchContents:
     context_lens: list[int] = empty_list()
     prompt_lens: list[int] = empty_list()
     blocks: list[list[int]] = empty_list()
+    sliding_blocks: list[list[int]] = empty_list()
     logits_positions: list[list[int]] = empty_list()
 
     def get_num_tokens(self):
@@ -786,6 +831,7 @@ class BatchContents:
                              token_ids=[t.copy() for t in self.token_ids],
                              context_lens=self.context_lens.copy(),
                              blocks=[b.copy() for b in self.blocks],
+                             sliding_blocks=[b.copy() for b in self.sliding_blocks],
                              logits_positions=[lp.copy() for lp in self.logits_positions])
 
 
@@ -1437,13 +1483,13 @@ def trim_attn_metadata(metadata: HPUAttentionMetadataV1) -> object:
     # input_hash("abc") != input_hash("cba")
     attention_metadata = subtuple(metadata, 'TrimmedAttentionMetadata', [
         'attn_bias', 'seq_lens_tensor', 'context_lens_tensor', 'block_list', 'block_mapping', 'block_usage',
-        'slot_mapping', 'is_prompt', 'block_size', 'block_groups', 'window_block_list', 'window_block_mapping',
-        'window_block_usage', 'window_block_groups', 'window_attn_bias', 'chunked_block_mapping', 'chunked_attn_bias',
-        'chunked_block_list', 'chunked_block_usage', 'chunked_block_groups', 'prep_initial_states',
-        'has_initial_states_p', 'last_chunk_indices_p', 'load_indices_tensor', 'store_indices_tensor',
-        'query_start_loc', 'query_start_loc_p', 'padding_mask_flat', 'blocks_caching_range',
-        'mamba_chunks_to_block_mapping', 'seqlens_offsets_for_blocks', 'image_seg_ids', 'indexer_block_index',
-        'mamba_spec_load_indices', 'mamba_spec_store_indices', 'mamba_spec_conv_offsets'
+        'slot_mapping', 'is_prompt', 'block_size', 'block_groups', 'window_block_list', 'window_slot_mapping',
+        'window_block_mapping', 'window_block_usage', 'window_block_groups', 'window_attn_bias',
+        'chunked_block_mapping', 'chunked_attn_bias', 'chunked_block_list', 'chunked_block_usage',
+        'chunked_block_groups', 'prep_initial_states', 'has_initial_states_p', 'last_chunk_indices_p',
+        'load_indices_tensor', 'store_indices_tensor', 'query_start_loc', 'query_start_loc_p', 'padding_mask_flat',
+        'blocks_caching_range', 'mamba_chunks_to_block_mapping', 'seqlens_offsets_for_blocks', 'image_seg_ids',
+        'indexer_block_index', 'mamba_spec_load_indices', 'mamba_spec_store_indices', 'mamba_spec_conv_offsets'
     ])
     return attention_metadata
 
@@ -1591,6 +1637,18 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self.sliding_window = model_config.get_sliding_window()
         self.interleaved_sliding_window = (is_interleaved(vllm_config.model_config.hf_text_config)
                                            and self.sliding_window)
+        # Window-sized KV storage for interleaved sliding-window models
+        # (issue #1832): sliding layers get a SlidingWindowManager KV cache
+        # group so the scheduler frees the blocks that leave the window, and
+        # the worker reads and writes them through their own group's block
+        # table. Scoped to gemma4 (the window list/mask machinery this rides
+        # on is gemma4-shaped today); uniform sliding-window models keep the
+        # legacy full-length storage.
+        self._sliding_window_kv_storage = (bool(self.interleaved_sliding_window) and bool(self.sliding_window)
+                                           and self._get_model_type() == "gemma4")
+        if self._sliding_window_kv_storage and vllm_config.speculative_config is not None:
+            raise NotImplementedError(
+                "Window-sized KV storage for sliding-window layers does not support speculative decoding yet.")
         # Gemma4 makes tokens within one image's span attend bidirectionally
         # (prefix-LM). `is_mm_prefix_lm` is upstream's own predicate, which for
         # Gemma4 resolves to use_bidirectional_attention == "vision". Still
@@ -2632,10 +2690,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         cache_dtype_str = self.vllm_config.cache_config.cache_dtype
 
         def _supported(layer_name: str, layer_config: KVCacheLayerConfig) -> KVCacheLayerConfig:
-            # The HPU runner allocates full-attention and mamba caches only.
-            if not issubclass(layer_config.manager_cls, (FullAttentionManager, MambaManager)):
+            # The HPU runner allocates full-attention, sliding-window and
+            # mamba caches.
+            if not issubclass(layer_config.manager_cls, (FullAttentionManager, SlidingWindowManager, MambaManager)):
                 raise NotImplementedError(f"Layer {layer_name} needs a {layer_config.manager_cls.__name__} KV cache "
-                                          "manager; the HPU model runner supports only full attention and mamba.")
+                                          "manager; the HPU model runner supports only full attention, sliding "
+                                          "window and mamba.")
             return layer_config
 
         for layer_name, attn_module in forward_ctx.items():
@@ -2664,11 +2724,29 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     layer_configs[layer_name] = _supported(layer_name, layer_config)
             elif isinstance(attn_module, Attention):
                 if attn_module.attn_type == AttentionType.DECODER:
-                    layer_configs[layer_name] = FullAttentionManager.layer_config(
-                        AttentionSpec(block_size=block_size,
-                                      num_kv_heads=attn_module.num_kv_heads,
-                                      head_size=attn_module.head_size,
-                                      dtype=self.kv_cache_dtype))
+                    if getattr(attn_module, 'sliding_window', None) is not None and \
+                            self._sliding_window_kv_storage:
+                        # Interleaved sliding-window layers keep only their
+                        # window's KV blocks in storage: the SlidingWindowManager
+                        # group frees blocks once they fall entirely below the
+                        # window (upstream semantics, issue #1832), and the
+                        # worker reads/writes through the group's own block
+                        # table (see _get_sliding_window_group_id).
+                        layer_configs[layer_name] = SlidingWindowManager.layer_config(
+                            AttentionSpec(block_size=block_size,
+                                          num_kv_heads=attn_module.num_kv_heads,
+                                          head_size=attn_module.head_size,
+                                          dtype=self.kv_cache_dtype),
+                            sliding_window=attn_module.sliding_window)
+                    else:
+                        # Full-length storage: the previous behavior, kept for
+                        # full-attention layers, for uniform sliding-window
+                        # models, and when window storage is off.
+                        layer_configs[layer_name] = FullAttentionManager.layer_config(
+                            AttentionSpec(block_size=block_size,
+                                          num_kv_heads=attn_module.num_kv_heads,
+                                          head_size=attn_module.head_size,
+                                          dtype=self.kv_cache_dtype))
                 elif attn_module.attn_type in (AttentionType.ENCODER, AttentionType.ENCODER_ONLY):
                     # encoder-only attention does not need KV cache.
                     continue
@@ -3894,12 +3972,33 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             target_bs * target_seq <= self.max_num_tokens
 
     def _get_attention_group_id_for_hybrid(self):
-        if self.num_mamba_like_layers == 0 or len(self.kv_cache_config.kv_cache_groups) == 0:
+        if len(self.kv_cache_config.kv_cache_groups) == 0:
+            return 0
+        if self.num_mamba_like_layers == 0 and not self._sliding_window_kv_storage:
+            return 0
+        if self.num_mamba_like_layers == 0:
+            # Interleaved sliding-window models: the base block tables and
+            # slot mappings follow the full-attention group; the sliding
+            # layers read and write through their own group's table
+            # (_get_sliding_window_group_id).
+            for gid, group in enumerate(self.kv_cache_config.kv_cache_groups):
+                if _is_full_attn_group(group):
+                    return gid
             return 0
 
         for gid, group in enumerate(self.kv_cache_config.kv_cache_groups):
             if isinstance(group.distinct_specs[0], AttentionSpec):
                 return gid
+
+    def _get_sliding_window_group_id(self):
+        """Group id of the sliding-window attention group when window-sized
+        KV storage is active, else ``None``."""
+        if not self._sliding_window_kv_storage:
+            return None
+        for gid, group in enumerate(self.kv_cache_config.kv_cache_groups):
+            if _is_sliding_attn_group(group):
+                return gid
+        return None
 
     def _extract_prefill_batch_contents(self, num_prefills, num_decodes, num_scheduled_tokens, warmup=False):
         # DECODES are the first num_decodes REQUESTS.
@@ -3907,6 +4006,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         num_reqs = num_prefills + num_decodes
         block_table_cpu_tensor = self.input_batch.block_table[
             self._get_attention_group_id_for_hybrid()].get_cpu_tensor()
+        sliding_gid = self._get_sliding_window_group_id()
+        sliding_block_table_cpu = (self.input_batch.block_table[sliding_gid].get_cpu_tensor()
+                                   if sliding_gid is not None else None)
         all_batch_contents = [BatchContents()]
 
         for batch_idx in range(num_decodes, num_reqs):
@@ -3922,6 +4024,17 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             blocks = block_table_cpu_tensor[batch_idx, :num_blocks].tolist()
             if not warmup:
                 blocks = [self._resolve_block(b) for b in blocks]
+            sliding_blocks: list[int] = []
+            if sliding_block_table_cpu is not None:
+                # Retained window rows of the sliding group's own table:
+                # columns 0..L-1 in order (freed blocks pop from the front),
+                # trailing zeros are never-used columns.
+                sw_row_cap = (self.sliding_window // self.attn_block_size + 1 +
+                              round_up(seq_num_scheduled_tokens, self.attn_block_size) // self.attn_block_size + 1)
+                sw_row_cap = min(sw_row_cap, sliding_block_table_cpu.shape[1])
+                sliding_blocks = _trim_trailing_null_blocks(sliding_block_table_cpu[batch_idx, :sw_row_cap].tolist())
+                if not warmup:
+                    sliding_blocks = [self._resolve_block(b) for b in sliding_blocks]
             #NOTE(kzawora): In non-preemption scenario,
             # self.input_batch.num_prompt_tokens[batch_idx] == self.input_batch.num_tokens[batch_idx].
             # In preemption scenario num_tokens will also include the tokens emitted before preemption
@@ -3953,6 +4066,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 context_lens=[seq_num_computed_tokens],
                 prompt_lens=[num_prompt_tokens],
                 blocks=[blocks],
+                sliding_blocks=[sliding_blocks],
                 logits_positions=[logits_positions],
             )
             if self._can_merge_prefill_contents(all_batch_contents[-1], new_batch_contents):
@@ -4010,20 +4124,40 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         token_slots = [[blocks[bi] * slot_block_size + bo for bi, bo in assignment]
                        for blocks, assignment in zip(contents.blocks, block_assignment)]
         token_groups = [[i] * len(tid) for i, tid in enumerate(token_ids)]
+        window_token_slots = None
+        if self._get_sliding_window_group_id() is not None:
+            # Sliding layers write their KV through the sliding group's own
+            # window-sized rows; out-of-window and absent rows keep -1, the
+            # token_slots padding convention (masked on insert).
+            window_token_slots = []
+            chunk_ends = [cl + ql for cl, ql in zip(context_lens, query_lens)]
+            for positions, srows, chunk_end in zip(token_positions, contents.sliding_blocks, chunk_ends):
+                window_token_slots.append(
+                    sliding_window_slot_ids(srows, positions, slot_block_size, chunk_end, pad_slot_id=-1))
         # num_context_blocks for block_table indexing uses attn_block_size
         # (matches kernel_block_size / InputBatch).
         num_context_blocks = [round_up(ctx_len, slot_block_size) // slot_block_size for ctx_len in context_lens]
         context_blocks: list = [blocks[:num] for blocks, num in zip(contents.blocks, num_context_blocks)]
         num_context_blocks = [len(b) for b in context_blocks]
         context_groups = [[i] * b for i, b in enumerate(num_context_blocks)]
-        if self.interleaved_sliding_window and self._get_model_type() == "gemma4":
+        sliding_window_rows = self._get_sliding_window_group_id() is not None
+        if self.interleaved_sliding_window and (sliding_window_rows or self._get_model_type() == "gemma4"):
             # Keep one extra block: a `sliding_window`-token window that ends at an
             # arbitrary (non-block-aligned) context boundary straddles
             # `sliding_window // block_size + 1` blocks.
             # Dropping it would silently mask real in-window tokens for
             # chunked prefill with a non-block-aligned context_len.
             sliding_block_size = self.sliding_window // self.attn_block_size + 1
-            window_context_blocks_raw = [blocks[-sliding_block_size:] for blocks in context_blocks]
+            if sliding_window_rows:
+                # Window-sized storage: the sliding group's own (window-sized)
+                # block table is the gather frame; fall back to the legacy
+                # full-table trim when no rows were extracted (warmup/dummy).
+                window_context_blocks_raw = [
+                    srows[-sliding_block_size:] if srows else blocks[-sliding_block_size:]
+                    for srows, blocks in zip(contents.sliding_blocks, context_blocks)
+                ]
+            else:
+                window_context_blocks_raw = [blocks[-sliding_block_size:] for blocks in context_blocks]
         # Bucketing uses self.block_size so that file-based buckets
         # (generated at the original block_size) continue to match.
         bucketing_ctx_blocks = [round_up(ctx_len, self.block_size) // self.block_size for ctx_len in context_lens]
@@ -4061,6 +4195,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         else:
             token_positions = align_and_pad(token_positions, (target_bs, target_seq), itertools.repeat(-1))
         token_slots = align_and_pad(token_slots, (target_bs, target_seq), itertools.repeat(-1))
+        if window_token_slots is not None:
+            window_token_slots = align_and_pad(window_token_slots, (target_bs, target_seq), itertools.repeat(-1))
         token_groups = align_and_pad(token_groups, (target_bs, target_seq), itertools.repeat(-1))
         if self.use_merged_prefill:
             # Context slots per request, in block order; slots past the context length belong to no request.
@@ -4299,6 +4435,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         token_ids = async_h2d_copy(token_ids, dtype=torch.int32)
         token_positions = async_h2d_copy(token_positions, dtype=torch.int32)
         token_slots = async_h2d_copy(token_slots, dtype=torch.int64)
+        window_token_slots_t = None
+        if window_token_slots is not None:
+            window_token_slots_t = async_h2d_copy(window_token_slots, dtype=torch.int64)
         logits_indices = async_h2d_copy(logits_indices, dtype=torch.int32)
         context_lens = async_h2d_copy(context_lens, dtype=torch.int32)
         context_blocks_t: Optional[torch.tensor]
@@ -4337,6 +4476,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             mamba_chunks_to_block_mapping=mamba_chunks_to_block_mapping,
             seqlens_offsets_for_blocks=seqlens_offsets_for_blocks,
             window_block_list=window_context_blocks_t,
+            window_slot_mapping=window_token_slots_t,
             image_seg_ids=image_seg_ids_t)
         return PrefillInputData(request_ids=[req_ids],
                                 prompt_lens=[query_lens],
@@ -4362,6 +4502,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             token_ids=[token_ids],
             context_lens=[context_len],
             blocks=[blocks],
+            sliding_blocks=[
+                blocks[-(self.sliding_window // self.attn_block_size + 1):]
+                if self._get_sliding_window_group_id() is not None else []
+            ],
             logits_positions=[logits_positions],
         )
 
@@ -4389,7 +4533,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                   context_lens,
                                   block_table_cpu_tensor,
                                   scheduler_output=None,
-                                  dp_dummy=False) -> DecodeInputData:
+                                  dp_dummy=False,
+                                  sliding_block_table_cpu=None) -> DecodeInputData:
 
         decode_block_size = self.attn_block_size
 
@@ -4432,6 +4577,20 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     block_tables_list.append(seq_block_table if n_j == n else block_table_cpu_tensor[i, :n_j].tolist())
                 else:
                     block_tables_list.append(seq_block_table[:1])
+        # Retained window rows of the sliding group's own table, in gather
+        # order (columns 0..L-1; freed blocks pop from the front). The cap
+        # bounds the tolist(); the tail slice below fixes the frame width.
+        sliding_block_tables_full: list[list[int]] = []
+        if sliding_block_table_cpu is not None:
+            sw_row_caps = (self.sliding_window // decode_block_size + 2 +
+                           round_up(num_tokens, decode_block_size) // decode_block_size)
+            for i in range(num_decodes):
+                sw_row_cap = min(sw_row_caps, sliding_block_table_cpu.shape[1])
+                seq_sw = _trim_trailing_null_blocks(sliding_block_table_cpu[i, :sw_row_cap].tolist())
+                if not seq_sw:
+                    # DP dummy / warmup row: keep the window bucket width.
+                    seq_sw = [0] * (self.sliding_window // decode_block_size + 1)
+                sliding_block_tables_full.append(seq_sw)
 
         ###################################
         # initialize positions with padding
@@ -4524,6 +4683,19 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             if num_pad_tokens:
                 slot_mapping[:num_decodes][pad_tokens] = torch.tensor(
                     [next(dummy_slots) for _ in range(num_pad_tokens)], dtype=slot_mapping.dtype)
+        window_slot_mapping = None
+        if sliding_block_tables_full:
+            # Sliding layers write their KV through the sliding group's own
+            # window-sized rows; pad and draft-pad entries keep the base
+            # slot_mapping's dummy-slot values.
+            window_slot_mapping = slot_mapping.clone()
+            for i in range(num_decodes):
+                rows = [self._resolve_block(b) for b in sliding_block_tables_full[i]]
+                n_tok = min(num_tokens_per_req[i], num_tokens)
+                chunk_end = int(context_lens[i]) + n_tok
+                positions = list(range(int(context_lens[i]), chunk_end))
+                for j, slot in enumerate(sliding_window_slot_ids(rows, positions, decode_block_size, chunk_end)):
+                    window_slot_mapping[i, j] = slot
 
         # Async scheduling with speculative decoding: the positions above count
         # all drafts of the previous step as accepted, while delta of them (per
@@ -4557,6 +4729,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             token_ids = token_ids.view(-1, 1)
             positions = padded_index.view(-1, 1)
             slot_mapping = slot_mapping.view(-1, 1)
+            if window_slot_mapping is not None:
+                window_slot_mapping = window_slot_mapping.view(-1, 1)
 
         logits_indices = torch.zeros(padded_batch_size, dtype=torch.int32, device='cpu')
 
@@ -4586,6 +4760,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             # so its delta would move them below 0, out of the RoPE table.
             positions_device = (positions_device - delta_rows.view(-1, 1).to(positions_device.dtype)).clamp(min=0)
         block_tables_list = self._resolve_all_blocks(block_tables_list)
+        if sliding_block_tables_full:
+            sliding_block_tables_full = self._resolve_all_blocks(sliding_block_tables_full)
 
         # CONTEXT_LENS [batch_size]
         block_list, block_groups, block_usage, *block_ends = \
@@ -4614,12 +4790,19 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             if model_type is not None and model_type in ["gpt_oss"]:
                 sliding_block_size += 1
 
-            window_block_tables = [block_table[-sliding_block_size:] for block_table in block_tables_list]
+            if sliding_block_tables_full:
+                # Window-sized storage: the window reads gather the sliding
+                # group's own (window-sized) rows; keep the last
+                # sliding_block_size rows so the frame width matches warmup.
+                window_block_tables = [bt[-sliding_block_size:] for bt in sliding_block_tables_full]
+            else:
+                window_block_tables = [block_table[-sliding_block_size:] for block_table in block_tables_list]
             # Sliding window blocks have scattered IDs (not identity layout),
             # so force non-contiguous mode to use gather-by-id fetch
+            window_slot_src = window_slot_mapping if window_slot_mapping is not None else slot_mapping
             window_block_list, window_block_groups, window_block_usage = \
                 self.get_habana_paged_attn_buffers(
-                    window_block_tables, slot_mapping.tolist(),
+                    window_block_tables, window_slot_src.tolist(),
                     padded_batch_size * num_tokens,
                     block_size=decode_block_size,
                     force_non_contiguous=True)
@@ -4734,6 +4917,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             slot_mapping_device = slot_variants_device.view(len(slot_variants), -1).gather(
                 0,
                 delta_rows.to(torch.long).view(1, -1)).view(slot_mapping_device.shape).to(slot_mapping_device.dtype)
+        window_slot_mapping_device = (async_h2d_copy(window_slot_mapping, device=self.device) if
+                                      (self.interleaved_sliding_window and window_slot_mapping is not None) else None)
         window_block_list_device = async_h2d_copy(window_block_list,
                                                   device=self.device) if self.interleaved_sliding_window else None
         window_block_usage_device = async_h2d_copy(window_block_usage,
@@ -4805,6 +4990,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             window_block_list=window_block_list_device,
             window_block_usage=window_block_usage_device,
             window_block_groups=window_block_groups_device,
+            window_slot_mapping=window_slot_mapping_device,
             chunked_block_list=chunked_block_list_device,
             chunked_block_usage=chunked_block_usage_device,
             chunked_block_groups=chunked_block_groups_device,
@@ -4843,10 +5029,15 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 dummy_decode_input_data = self._create_dummy_decode_input_data()
                 return DecodeInputData(num_decodes=0), dummy_decode_input_data
             return DecodeInputData(num_decodes=0), None
+        sliding_gid = self._get_sliding_window_group_id()
         return self._create_decode_input_data(
-            num_decodes, num_scheduled_tokens, self.input_batch.num_computed_tokens_cpu[:num_decodes],
+            num_decodes,
+            num_scheduled_tokens,
+            self.input_batch.num_computed_tokens_cpu[:num_decodes],
             self.input_batch.block_table[self._get_attention_group_id_for_hybrid()].get_cpu_tensor(),
-            scheduler_output), None
+            scheduler_output,
+            sliding_block_table_cpu=(self.input_batch.block_table[sliding_gid].get_cpu_tensor()
+                                     if sliding_gid is not None else None)), None
 
     def _create_dummy_decode_input_data(self) -> DecodeInputData:
         # create dummy decode input data with batch size 1
@@ -4854,11 +5045,18 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         num_dummy_scheduled_tokens = [1]
         context_lens = np.array([128])
         block_table_cpu_tensor = torch.zeros([self._dummy_num_blocks], dtype=torch.int32).reshape(1, -1)
+        sliding_table_cpu = None
+        if self._get_sliding_window_group_id() is not None:
+            # Same window-row shapes a real decode gathers, so the DP dummy
+            # keeps the warmed-up window bucket shapes.
+            sw_rows = self.sliding_window // self.attn_block_size + 1
+            sliding_table_cpu = torch.zeros([max(sw_rows, 1)], dtype=torch.int32).reshape(1, -1)
         return self._create_decode_input_data(num_dummy_decodes,
                                               num_dummy_scheduled_tokens,
                                               context_lens,
                                               block_table_cpu_tensor,
-                                              dp_dummy=True)
+                                              dp_dummy=True,
+                                              sliding_block_table_cpu=sliding_table_cpu)
 
     def _get_cumsum_and_arange(
         self,
@@ -8458,7 +8656,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # Stays empty without mamba-like layers: their block tables are not
         # split into kernel blocks.
         kernel_block_size_by_gid: dict[int, int] = {}
-        if self.num_gdn > 0 or self.num_mamba_like_layers > 0:
+        sliding_group_ids = sorted(gid for gid, group in enumerate(kv_cache_config.kv_cache_groups)
+                                   if _is_sliding_attn_group(group))
+        has_sliding_attn_groups = bool(sliding_group_ids)
+        if self.num_gdn > 0 or self.num_mamba_like_layers > 0 or has_sliding_attn_groups:
             # One entry per group, also for the runner-only encoder-only group,
             # which the input batch does not hold: drop it.
             kernel_block_sizes = prepare_kernel_block_sizes(kv_cache_config, self.attn_groups)
@@ -8473,6 +8674,14 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 kernel_block_size_by_gid[gid] for gid, kv_cache_group in enumerate(kv_cache_config.kv_cache_groups)
                 if _is_full_attn_group(kv_cache_group)
             ]
+            if has_sliding_attn_groups and selected_attn_kernel_sizes:
+                # The window metadata machinery treats the sliding and
+                # full-attention kernel granularities as one decode_block_size.
+                sliding_kernel_sizes = [kernel_block_size_by_gid[gid] for gid in sliding_group_ids]
+                if any(k != selected_attn_kernel_sizes[0] for k in sliding_kernel_sizes):
+                    raise NotImplementedError(
+                        "Window-sized KV storage needs the sliding and full-attention groups to share one kernel "
+                        f"block size; full={selected_attn_kernel_sizes} sliding={sliding_kernel_sizes}.")
             if selected_attn_kernel_sizes:
                 self.attn_block_size = selected_attn_kernel_sizes[0]
                 if len(set(selected_attn_kernel_sizes)) > 1:
@@ -8734,9 +8943,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     # Per-layer spec: heterogeneous groups (e.g. Gemma4 with
                     # head_dim 256/512 and kv_heads 8/2) size each layer's KV
                     # storage from its own spec.
-                    kv_cache_spec = next((g.kv_cache_specs[layer_name]
-                                          for g in kv_cache_config.kv_cache_groups if layer_name in g.kv_cache_specs),
-                                         None)
+                    kv_cache_spec = None
+                    kv_cache_group_idx = None
+                    for gid, g in enumerate(kv_cache_config.kv_cache_groups):
+                        if layer_name in g.kv_cache_specs:
+                            kv_cache_group_idx = gid
+                            kv_cache_spec = g.kv_cache_specs[layer_name]
+                            break
                     assert kv_cache_spec is not None, f"No spec found for {layer_name}"
 
                     # PR #51718: KVCacheTensor.size is now the total backing
@@ -8747,7 +8960,18 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     # (including heterogeneous ones like Gemma4).
                     num_blocks = kv_cache_config.num_blocks
                     if isinstance(kv_cache_spec, AttentionSpec):
-                        kv_cache_shape = self.attn_backend.get_kv_cache_shape(num_blocks + 1, kv_cache_spec.block_size,
+                        # Virtual block splitting (see the hybrid path above):
+                        # when a hybrid group's page bytes made core scale this
+                        # group's block size, the flat tensor holds
+                        # spec.block_size // kernel_block_size kernel blocks
+                        # per scheduler block.
+                        attn_kernel_block_size = kernel_block_size_by_gid.get(kv_cache_group_idx)
+                        if attn_kernel_block_size is None or attn_kernel_block_size > kv_cache_spec.block_size:
+                            attn_kernel_block_size = kv_cache_spec.block_size
+                        blocks_per_kv_block = kv_cache_spec.block_size // attn_kernel_block_size
+                        num_kernel_blocks = num_blocks * blocks_per_kv_block
+                        kv_cache_shape = self.attn_backend.get_kv_cache_shape(num_kernel_blocks + 1,
+                                                                              attn_kernel_block_size,
                                                                               kv_cache_spec.num_kv_heads,
                                                                               kv_cache_spec.head_size)
                         v_cache_shape = None if self.model_config.use_mla else kv_cache_shape
@@ -8771,7 +8995,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                 torch.ones(kv_scales_shape, dtype=torch.bfloat16, device=self.device) * min_val \
                                 if create_dynamic_scales else None
                             value_scales_on_hidden = torch.ones(
-                                [num_blocks + 1, kv_cache_spec.num_kv_heads, kv_cache_spec.head_size],
+                                [num_kernel_blocks + 1, kv_cache_spec.num_kv_heads, kv_cache_spec.head_size],
                                 dtype=torch.bfloat16,
                                 device=self.device) * min_val if create_dynamic_scales else None
                             value_scales = (value_scales_on_T,
