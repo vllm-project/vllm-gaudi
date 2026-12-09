@@ -20,7 +20,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     TransferResult,
 )
-from vllm.v1.kv_offload.cpu.gpu_worker import (
+from vllm.v1.kv_offload.cpu.worker import (
     CPUOffloadingWorker,
     SingleDirectionOffloadingHandler,
 )
@@ -266,6 +266,7 @@ def CPUOffloadingWorker_init_(
     defer_host_setup: bool = False,
     prefault_shard: tuple[int, int] | None = None,
     pin_pace: float = 2.0,
+    runtime=None,
 ):
     """HPU CPUOffloadingWorker initializer.
 
@@ -293,12 +294,14 @@ def CPUOffloadingWorker_init_(
             non-CUDA platforms (vLLM PR #66583), so the CPU tier is set up here.
         prefault_shard: unused on HPU (shared-region pre-faulting only).
         pin_pace: unused on HPU (background pinning only).
+        runtime: unused on HPU; upstream's per-platform ``DeviceRuntime``
+            (vLLM PR #70073) has no HPU registration, so copies stay here.
     """
     if mmap_region is not None:
         raise NotImplementedError("HPU CPU offloading does not support a shared offload region "
                                   "(TieringOffloadingSpec); use CPUOffloadingSpec.")
     # HPU offloading does not use background host setup.
-    del canonical_layout, defer_host_setup, prefault_shard, pin_pace
+    del canonical_layout, defer_host_setup, prefault_shard, pin_pace, runtime
     # Upstream resolves GPU block IDs to device pointers against the first data
     # ref of each group (vLLM PR #56076); keep its base/stride to invert that.
     ref_tensor = kv_caches.tensors[kv_caches.group_data_refs[0][0].tensor_idx].tensor
