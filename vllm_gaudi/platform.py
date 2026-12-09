@@ -463,6 +463,9 @@ class HpuPlatform(Platform):
         if spec is not None:
             from vllm.v1.worker.gpu.spec_decode.xpress.config import XPressSpeculatorConfig
 
+            # The HPU spec-decode verify and draft steps build 1-D positions; M-RoPE needs [3, num_tokens].
+            if getattr(model_config, "uses_mrope", False):
+                unsupported.append("speculative decoding on M-RoPE models")
             if spec.custom_method is not None:
                 unsupported.append(f"custom speculative method '{spec.custom_method}'")
             if spec.method == "dspark":

@@ -628,6 +628,8 @@ _UNSUPPORTED_ENGINE_FEATURES = [
     ("diffusion models", lambda c: setattr(c.model_config, "is_diffusion", True)),
     ("batch-sharded sampling", lambda c: setattr(c.parallel_config, "enable_batch_sharded_sampling", True)),
     ("Step5", lambda c: setattr(c.model_config, "architecture", "Step5ForCausalLM")),
+    ("speculative decoding on M-RoPE models", lambda c:
+     (setattr(c.model_config, "uses_mrope", True), setattr(c, "speculative_config", _spec_config()))),
 ]
 
 # Added upstream after Model Runner V1 was removed and served there only by Model Runner V2: (id, feature, enable).
@@ -668,6 +670,12 @@ def test_mrv2_only_features_fail_at_startup(feature, enable):
     [None, _spec_config(), _dflash_spec(["DFlashDraftModel"], ["full_attention"])])
 def test_supported_engine_config_passes_startup(speculative_config):
     _run_check_and_update_config(_engine_config(speculative_config=speculative_config))
+
+
+def test_mrope_without_speculative_decoding_passes_startup():
+    vllm_config = _engine_config()
+    vllm_config.model_config.uses_mrope = True
+    _run_check_and_update_config(vllm_config)
 
 
 def test_empty_masked_token_ids_pass_startup():
