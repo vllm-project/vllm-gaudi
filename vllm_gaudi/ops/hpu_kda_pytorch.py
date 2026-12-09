@@ -725,6 +725,11 @@ def tag_kda_cache_groups(named_modules, kv_cache_groups, is_mamba_group: Callabl
     for module_name, module in named_modules:
         if not hasattr(module, "in_proj_qkvgfab"):
             continue
+        # torch.compile wraps submodules in an OptimizedModule that inserts an
+        # ``_orig_mod`` segment into their named_modules() paths, while the
+        # KV-cache-group layer_names keep the unwrapped forms (issue #1975):
+        # drop it so the module-path fallback below still finds the layer.
+        module_name = ".".join(part for part in module_name.split(".") if part != "_orig_mod")
         prefix = getattr(module, "prefix", None) or module_name
         group_id = layer_to_group.get(prefix, layer_to_group.get(module_name, -1))
         if group_id < 0:
