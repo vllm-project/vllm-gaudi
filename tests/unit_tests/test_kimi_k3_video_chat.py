@@ -3,7 +3,7 @@
 
 The renderer hook turns every video part into an image part and passes the matching ``image_prompts`` to the encoder,
 which tokenizes each prompt on its own. Needs the Kimi-K3 tokenizer remote code (``tokenization_kimi.py`` and
-``encoding_k3.py``) in the local Hugging Face cache; skipped otherwise.
+``encoding_k3.py``), downloaded when not cached; skipped when it can be neither found nor downloaded.
 """
 import inspect
 from types import SimpleNamespace
@@ -11,6 +11,8 @@ from types import SimpleNamespace
 import pytest
 
 TOKENIZER_ID = "moonshotai/Kimi-K3"
+TOKENIZER_REV = "0352df43ab9ad7b90c37b473adbcdda2d4a7a66b"
+TOKENIZER_FILES = ["tokenizer_config.json", "tiktoken.model", "tokenization_kimi.py", "encoding_k3.py", "config.json"]
 VIDEO_PH, IMAGE_PH = "<|kimi_video_placeholder|>", "<|kimi_image_placeholder|>"
 VIDEO = {"type": "video"}
 IMAGE = {"type": "image"}
@@ -21,13 +23,9 @@ def _text(text):
 
 
 @pytest.fixture(scope="module")
-def tokenizer():
+def tokenizer(pinned_remote_tokenizer):
     pytest.importorskip("tiktoken")
-    from transformers import AutoTokenizer
-    try:
-        return AutoTokenizer.from_pretrained(TOKENIZER_ID, trust_remote_code=True, local_files_only=True)
-    except (OSError, ValueError) as e:
-        pytest.skip(f"{TOKENIZER_ID} tokenizer remote code is not available offline: {e}")
+    return pinned_remote_tokenizer(TOKENIZER_ID, TOKENIZER_REV, TOKENIZER_FILES)
 
 
 @pytest.fixture
