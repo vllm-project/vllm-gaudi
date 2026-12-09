@@ -1,5 +1,6 @@
 import functools
 import gc
+import os
 
 import torch
 from vllm.distributed import (init_distributed_environment, initialize_model_parallel)
@@ -94,6 +95,9 @@ def pinned_remote_tokenizer():
         try:
             # Cache first: with a commit hash and no cached tree listing, snapshot_download asks the Hub even offline.
             path = snapshot_download(repo_id=repo_id, revision=revision, allow_patterns=files, local_files_only=True)
+            # Without a cached tree listing a partial snapshot folder is returned as is: treat it as a miss.
+            if not all(os.path.isfile(os.path.join(path, f)) for f in files):
+                raise FileNotFoundError(f"{path} lacks some of {files}")
         except (OSError, ValueError):
             if constants.HF_HUB_OFFLINE or not _hub_reachable():
                 pytest.skip(f"{repo_id}@{revision} is not cached and the Hub is not reachable")
