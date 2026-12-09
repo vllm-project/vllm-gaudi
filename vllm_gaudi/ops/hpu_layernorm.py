@@ -16,6 +16,11 @@ class HPURMSNorm(RMSNorm):
         HPUFusedRMSNorm = rms_norm()
         if residual is not None:
             orig_shape = x.shape
+            # x and residual always carry the same number of elements, but
+            # under torch.compile their token dims may be independent symbolic
+            # sizes. Give the shape solver the equality explicitly so the
+            # reshape below is provably valid (#1928).
+            torch._check(x.numel() == residual.numel())
             residual = residual + x.reshape(residual.shape)
             # Note: HPUFusedRMSNorm requires 3D tensors as inputs
             x = HPUFusedRMSNorm.apply(residual, self.weight, self.variance_epsilon)
@@ -39,6 +44,11 @@ class HPUGemmaRMSNorm(GemmaRMSNorm):
         gemma_weight = self.weight + 1.0
         if residual is not None:
             orig_shape = x.shape
+            # x and residual always carry the same number of elements, but
+            # under torch.compile their token dims may be independent symbolic
+            # sizes. Give the shape solver the equality explicitly so the
+            # reshape below is provably valid (#1928).
+            torch._check(x.numel() == residual.numel())
             residual = residual + x.reshape(residual.shape)
             # Note: HPUFusedRMSNorm requires 3D tensors as inputs
             x = HPUFusedRMSNorm.apply(residual, gemma_weight, self.variance_epsilon)
