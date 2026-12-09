@@ -2585,14 +2585,28 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         return self.lora_manager.create_lora_manager(model, vllm_config)
 
     def set_active_loras(self, lora_requests: set[LoRARequest], lora_mapping: LoRAMapping) -> None:
-        if not self.lora_manager:
-            raise RuntimeError("LoRA is not enabled.")
-        self.lora_manager.set_active_adapters(lora_requests, lora_mapping)
+        self._lora_manager_or_raise().set_active_adapters(lora_requests, lora_mapping)
 
     def remove_all_loras(self):
-        if not self.lora_manager:
+        self._lora_manager_or_raise().remove_all_adapters()
+
+    def _lora_manager_or_raise(self) -> LRUCacheWorkerLoRAManager:
+        lora_manager = getattr(self, "lora_manager", None)
+        if lora_manager is None:
             raise RuntimeError("LoRA is not enabled.")
-        self.lora_manager.remove_all_adapters()
+        return lora_manager
+
+    def add_lora(self, lora_request: LoRARequest) -> bool:
+        return self._lora_manager_or_raise().add_adapter(lora_request)
+
+    def remove_lora(self, lora_id: int) -> bool:
+        return self._lora_manager_or_raise().remove_adapter(lora_id)
+
+    def pin_lora(self, lora_id: int) -> bool:
+        return self._lora_manager_or_raise().pin_adapter(lora_id)
+
+    def list_loras(self) -> set[int]:
+        return self._lora_manager_or_raise().list_adapters()
 
     def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
         """
