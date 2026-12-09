@@ -463,7 +463,8 @@ class HpuPlatform(Platform):
         if spec is not None:
             from vllm.v1.worker.gpu.spec_decode.xpress.config import XPressSpeculatorConfig
 
-            # The HPU spec-decode verify and draft steps build 1-D positions; M-RoPE needs [3, num_tokens].
+            # M-RoPE needs [3, num_tokens] positions, but HPU spec decode passes 1-D ones: the verify step replaces
+            # its one-per-request M-RoPE positions with padded_index, and the drafter flattens them.
             if getattr(model_config, "uses_mrope", False):
                 unsupported.append("speculative decoding on M-RoPE models")
             if spec.custom_method is not None:
