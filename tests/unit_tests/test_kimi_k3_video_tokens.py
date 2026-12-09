@@ -75,12 +75,15 @@ def _fake_renderer(tokenizer):
 @pytest.mark.parametrize("hooked", [False, True])
 def test_completions_tokenize_through_the_module_level_encoder(tokenizer, monkeypatch, hooked):
     """KimiK3Renderer._tokenize_prompt looks encode_k3_text_prompt up in its module at call time, so the install
-    can rebind it there; without the hook (negative control) the placeholder after a space is lost."""
+    can rebind it there; without the hook (negative control) the placeholder after a space is lost.
+
+    Both cases set the module attribute: an earlier test that applied the plugin patches leaves the hook installed."""
     import vllm.renderers.kimi_k3 as k3_renderer
     from vllm.renderers.params import TokenizeParams
+    from vllm.transformers_utils.processors.kimi_k3 import encode_k3_text_prompt
     from vllm_gaudi.models.kimi_k3_video import encode_k3_text_prompt_with_video
-    if hooked:
-        monkeypatch.setattr(k3_renderer, "encode_k3_text_prompt", encode_k3_text_prompt_with_video)
+    encoder = encode_k3_text_prompt_with_video if hooked else encode_k3_text_prompt
+    monkeypatch.setattr(k3_renderer, "encode_k3_text_prompt", encoder)
     prompt = {"prompt": PROMPTS["after a space"], "multi_modal_data": {"video": ["video"]}}
     ids = k3_renderer.KimiK3Renderer._tokenize_prompt(_fake_renderer(tokenizer), prompt,
                                                       TokenizeParams(max_total_tokens=None, add_special_tokens=False))
