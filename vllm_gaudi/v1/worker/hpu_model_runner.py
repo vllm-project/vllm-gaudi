@@ -1452,6 +1452,10 @@ def round_up(value: int, k: int):
     return (value + k - 1) // k * k
 
 
+# Request id of the dummy prefills a DP rank runs to match the other ranks' prefill batches.
+DP_DUMMY_PREFILL_REQ_ID = str(-1)
+
+
 def get_dp_padding(num_tokens: int, dp_size: int, dp_rank: int) -> int:
     if dp_size == 1:
         return 0
@@ -3346,6 +3350,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         seg = torch.zeros(target_bs, target_seq, dtype=torch.int32, device='cpu')
         found = False
         for batch_row, req_id in enumerate(req_ids):
+            if req_id == DP_DUMMY_PREFILL_REQ_ID:
+                # DP dummy row: no request, no images; its row stays 0.
+                continue
             req_state = self.requests[req_id]
             num_computed_tokens = req_state.num_computed_tokens
             for k, mm_feature in enumerate(req_state.mm_features, start=1):
@@ -3738,9 +3745,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             cl = int(context_lens[b_idx])
             qsl = int(query_lens[b_idx])
 
-            req = self.requests[req_id]
-            assert req.mrope_positions is not None
-            mp = req.mrope_positions
+            if req_id == DP_DUMMY_PREFILL_REQ_ID:
+                # DP padding row: no request behind it, so text-only positions (same on all axes).
+                mp = torch.arange(cl + qsl, dtype=torch.int32).expand(3, -1)
+            else:
+                req = self.requests[req_id]
+                assert req.mrope_positions is not None
+                mp = req.mrope_positions
 
             mp_total = int(mp.size(1))
             remain = max(0, mp_total - cl)
@@ -4080,8 +4091,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             query_start_loc_p_cpu[1:] = torch.cumsum(torch.tensor(query_lens, dtype=torch.int32), dim=0)
 
             num_computed_tokens_p_cpu = torch.zeros(len(contents.req_ids), dtype=torch.int32)
+            # DP padding rows have no request: like the rows past len(req_ids) they get no initial state and the pad
+            # state slots. They only come after the real rows (a dummy batch holds nothing else).
+            mamba_req_ids = [req_id for req_id in contents.req_ids if req_id != DP_DUMMY_PREFILL_REQ_ID]
+            assert mamba_req_ids == contents.req_ids[:len(mamba_req_ids)]
 
-            for i, req_id in enumerate(contents.req_ids):
+            for i, req_id in enumerate(mamba_req_ids):
                 req_idx = self.input_batch.req_id_to_index[req_id]
                 # Get num_computed_tokens for this specific request
                 num_computed_tokens_p_cpu[i] = self.input_batch.num_computed_tokens_cpu[req_idx]
@@ -4120,11 +4135,14 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     mamba_block_size
                 )
 
-            req_indices = [self.input_batch.req_id_to_index[req_id] for req_id in contents.req_ids]
+            req_indices = [self.input_batch.req_id_to_index[req_id] for req_id in mamba_req_ids]
             if self.use_prefix_caching:
-                load_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices, block_idx_last_computed_token_cpu,
+                num_real = len(req_indices)
+                load_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices,
+                                                                       block_idx_last_computed_token_cpu[:num_real],
                                                                        target_bs)
-                store_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices, block_idx_last_scheduled_token_cpu,
+                store_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices,
+                                                                        block_idx_last_scheduled_token_cpu[:num_real],
                                                                         target_bs)
             else:
                 zeros = [0] * len(req_indices)
@@ -4136,7 +4154,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 assert mamba_block_size % self.mamba_chunk_size == 0
                 # GDN never reads the chunk-to-block mapping built below, so it may
                 # resume off the chunk grid, e.g. where the encoder cap stopped.
-                if self._mamba_reads_chunk_grid:
+                if self._mamba_reads_chunk_grid and req_indices:
                     assert context_lens[0] % self.mamba_chunk_size == 0
 
                 chunk_stride = mamba_block_size // self.mamba_chunk_size
@@ -4157,10 +4175,14 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     block_table_cpu_tensor = self.input_batch.block_table[group_idx].get_cpu_tensor()
                     first = block_idx_first_scheduled_token_cpu[0]
                     last = block_idx_last_scheduled_token_cpu[0]
-                    blocks_caching_range = block_table_cpu_tensor[req_indices[0], first:last + 1].clone()
+                    if not req_indices:
+                        # DP padding row: caches no blocks, so the ranges below stay all pad.
+                        blocks_caching_range = block_table_cpu_tensor.new_empty(0)
+                    else:
+                        blocks_caching_range = block_table_cpu_tensor[req_indices[0], first:last + 1].clone()
+                        if self._mamba_spec_decode and is_mamba_group(self.kv_cache_config.kv_cache_groups[group_idx]):
+                            self._drop_stale_mamba_blocks(blocks_caching_range, group_idx, req_indices[0], int(first))
                     n_blocks = blocks_caching_range.shape[0]
-                    if self._mamba_spec_decode and is_mamba_group(self.kv_cache_config.kv_cache_groups[group_idx]):
-                        self._drop_stale_mamba_blocks(blocks_caching_range, group_idx, req_indices[0], int(first))
 
                     # Compute scheduled-chunk index for each block's last chunk;
                     # clamp so partial last block maps to the last physical chunk.
@@ -4305,7 +4327,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                 logits_requests=[logits_requests])
 
     def _create_dummy_prefill_batch_contents(self, num_prefills: int) -> list[PrefillInputData]:
-        req_id = str(-1)
+        req_id = DP_DUMMY_PREFILL_REQ_ID
         context_len = 127 if has_kv_transfer_group() else 0
         query_len = 1 if has_kv_transfer_group() else 128
         prompt_tokens = 128
@@ -4346,7 +4368,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                   num_scheduled_tokens,
                                   context_lens,
                                   block_table_cpu_tensor,
-                                  scheduler_output=None) -> DecodeInputData:
+                                  scheduler_output=None,
+                                  dp_dummy=False) -> DecodeInputData:
 
         decode_block_size = self.attn_block_size
 
@@ -4607,7 +4630,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     mamba_block_size
                 )
 
-            req_indices = list(range(num_decodes))
+            # A DP dummy decode has no request: input batch row 0 is a real one, so it takes the pad state slots.
+            req_indices = [] if dp_dummy else list(range(num_decodes))
             spec_window_cols = None
             if self._mamba_spec_decode and self.use_prefix_caching and scheduler_output is not None:
                 # The conv window is read from the first slot of the previous
@@ -4618,9 +4642,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 store_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices, spec_window_cols[1],
                                                                         padded_batch_size, self._mamba_spec_group_ids)
             elif self.use_prefix_caching:
-                load_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices, block_idx_last_computed_token_cpu,
+                num_real = len(req_indices)
+                load_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices,
+                                                                       block_idx_last_computed_token_cpu[:num_real],
                                                                        padded_batch_size)
-                store_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices, block_idx_last_scheduled_token_cpu,
+                store_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices,
+                                                                        block_idx_last_scheduled_token_cpu[:num_real],
                                                                         padded_batch_size)
             else:
                 zeros = [0] * len(req_indices)
@@ -4807,8 +4834,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         num_dummy_scheduled_tokens = [1]
         context_lens = np.array([128])
         block_table_cpu_tensor = torch.zeros([self._dummy_num_blocks], dtype=torch.int32).reshape(1, -1)
-        return self._create_decode_input_data(num_dummy_decodes, num_dummy_scheduled_tokens, context_lens,
-                                              block_table_cpu_tensor)
+        return self._create_decode_input_data(num_dummy_decodes,
+                                              num_dummy_scheduled_tokens,
+                                              context_lens,
+                                              block_table_cpu_tensor,
+                                              dp_dummy=True)
 
     def _get_cumsum_and_arange(
         self,
@@ -7864,6 +7894,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             user_max_count = mm_options.count if mm_options and hasattr(mm_options, 'count') else 1
             if user_max_count is None:
                 user_max_count = 999  # vllm#69098: an entry without a count (was 999), as get_limit_per_prompt reads it
+            # A limit of 0, the modality's own or the 'image'/'video' entry it falls back to, leaves no item to warm.
+            if max_items == 0 or user_max_count == 0:
+                continue
 
             # Count graphs as we go (one per item count per resolution) and warn
             # once when the running total crosses the threshold. Wide count
