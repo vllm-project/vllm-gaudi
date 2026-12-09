@@ -4,13 +4,18 @@
 The K3 processor matches placeholders on token ids only. The video placeholder is ordinary text, so it must be
 encoded on its own; encoded with its neighbours it merges with a preceding space, a following newline or a second
 placeholder. The Kimi-K2.6 tokenizer has the same ``tiktoken.model`` (same sha256) and pre-tokenizer as Kimi-K3, and
-the placeholders are not special tokens in either, so it is used here. Skipped when it is not available offline.
+the placeholders are not special tokens in either, so it is used here. Skipped when it can be neither found in the
+Hugging Face cache nor downloaded.
 """
 import numpy as np
 import pytest
 from PIL import Image
 
 TOKENIZER_ID = "moonshotai/Kimi-K2.6"
+TOKENIZER_REV = "7eb5002f6aadc958aed6a9177b7ed26bb94011bb"
+TOKENIZER_FILES = [
+    "tokenizer_config.json", "tiktoken.model", "tokenization_kimi.py", "tool_declaration_ts.py", "config.json"
+]
 VIDEO_PH, IMAGE_PH = "<|kimi_video_placeholder|>", "<|kimi_image_placeholder|>"
 # Ids of the video placeholder encoded alone with the Kimi-K3 tiktoken.model.
 VIDEO_PH_IDS = [27, 91, 74, 30223, 37336, 114136, 91, 29]
@@ -26,13 +31,9 @@ K3_MEDIA_PROC_CFG = {"temporal_merge_kernel_size": 4, "sample_fps": 8.0}
 
 
 @pytest.fixture(scope="module")
-def tokenizer():
+def tokenizer(pinned_remote_tokenizer):
     pytest.importorskip("tiktoken")
-    from transformers import AutoTokenizer
-    try:
-        return AutoTokenizer.from_pretrained(TOKENIZER_ID, trust_remote_code=True, local_files_only=True)
-    except (OSError, ValueError) as e:
-        pytest.skip(f"{TOKENIZER_ID} tokenizer is not available offline: {e}")
+    return pinned_remote_tokenizer(TOKENIZER_ID, TOKENIZER_REV, TOKENIZER_FILES)
 
 
 def _count(ids, sub):
@@ -74,12 +75,15 @@ def _fake_renderer(tokenizer):
 @pytest.mark.parametrize("hooked", [False, True])
 def test_completions_tokenize_through_the_module_level_encoder(tokenizer, monkeypatch, hooked):
     """KimiK3Renderer._tokenize_prompt looks encode_k3_text_prompt up in its module at call time, so the install
-    can rebind it there; without the hook (negative control) the placeholder after a space is lost."""
+    can rebind it there; without the hook (negative control) the placeholder after a space is lost.
+
+    Both cases set the module attribute: an earlier test that applied the plugin patches leaves the hook installed."""
     import vllm.renderers.kimi_k3 as k3_renderer
     from vllm.renderers.params import TokenizeParams
+    from vllm.transformers_utils.processors.kimi_k3 import encode_k3_text_prompt
     from vllm_gaudi.models.kimi_k3_video import encode_k3_text_prompt_with_video
-    if hooked:
-        monkeypatch.setattr(k3_renderer, "encode_k3_text_prompt", encode_k3_text_prompt_with_video)
+    encoder = encode_k3_text_prompt_with_video if hooked else encode_k3_text_prompt
+    monkeypatch.setattr(k3_renderer, "encode_k3_text_prompt", encoder)
     prompt = {"prompt": PROMPTS["after a space"], "multi_modal_data": {"video": ["video"]}}
     ids = k3_renderer.KimiK3Renderer._tokenize_prompt(_fake_renderer(tokenizer), prompt,
                                                       TokenizeParams(max_total_tokens=None, add_special_tokens=False))
