@@ -368,7 +368,7 @@ def test_no_gdn_spec_rejection_without_speculative_config():
     assert _gdn_spec_rejections(cfg) == []
 
 
-def test_gdn_spec_rejected_for_granitemoehybrid():
+def test_no_gdn_spec_rejection_for_granitemoehybrid():
     # Plain mamba hybrids relabeled by transformers must not trip the guard.
     cfg = _fake_vllm_config(model_type="granitemoehybrid", gdn_layers=4, spec=_fake_spec_config())
     assert _gdn_spec_rejections(cfg) == []
