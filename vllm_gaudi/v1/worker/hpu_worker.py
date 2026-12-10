@@ -412,6 +412,18 @@ class HPUWorker(WorkerBase):
     def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
         return self.model_runner.get_kv_cache_layer_configs()  # type: ignore[union-attr]
 
+    def add_lora(self, lora_request) -> bool:
+        return self.model_runner.add_lora(lora_request)  # type: ignore[union-attr]
+
+    def remove_lora(self, lora_id: int) -> bool:
+        return self.model_runner.remove_lora(lora_id)  # type: ignore[union-attr]
+
+    def list_loras(self) -> set[int]:
+        return self.model_runner.list_loras()  # type: ignore[union-attr]
+
+    def pin_lora(self, lora_id: int) -> bool:
+        return self.model_runner.pin_lora(lora_id)  # type: ignore[union-attr]
+
     def reset_encoder_cache(self) -> None:
         self.model_runner.reset_encoder_cache()  # type: ignore[union-attr]
 

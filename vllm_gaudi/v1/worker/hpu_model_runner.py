@@ -2594,6 +2594,26 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             raise RuntimeError("LoRA is not enabled.")
         self.lora_manager.remove_all_adapters()
 
+    def add_lora(self, lora_request: LoRARequest) -> bool:
+        if getattr(self, "lora_manager", None) is None:
+            raise RuntimeError("LoRA is not enabled. Use --enable-lora to enable LoRA.")
+        return self.lora_manager.add_adapter(lora_request)
+
+    def remove_lora(self, lora_id: int) -> bool:
+        if getattr(self, "lora_manager", None) is None:
+            raise RuntimeError("LoRA is not enabled. Use --enable-lora to enable LoRA.")
+        return self.lora_manager.remove_adapter(lora_id)
+
+    def list_loras(self) -> set[int]:
+        if getattr(self, "lora_manager", None) is None:
+            raise RuntimeError("LoRA is not enabled. Use --enable-lora to enable LoRA.")
+        return self.lora_manager.list_adapters()
+
+    def pin_lora(self, lora_id: int) -> bool:
+        if getattr(self, "lora_manager", None) is None:
+            raise RuntimeError("LoRA is not enabled. Use --enable-lora to enable LoRA.")
+        return self.lora_manager.pin_adapter(lora_id)
+
     def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
         """
         Generates the KV cache layer config (allocation manager and cache
