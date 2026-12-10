@@ -543,6 +543,13 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
                     dtype=self.alibi_slopes.dtype,
                 )
 
+    # Window-sized storage with multiple sliding KV cache groups (upstream
+    # splits the sliding layers into per-layer groups for n:1 interleaved
+    # models): this layer's sliding group index, set by the runner after the
+    # KV cache groups exist, selecting the layer's rows in the by-group
+    # window tensors. 0 for the single-group case (also the default).
+    window_group_index = 0
+
     def forward(
         self,
         layer: AttentionLayer,
@@ -605,6 +612,11 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
         # for sliding layers; this routes only the KV write slots.
         if self.sliding_window is not None and getattr(attn_metadata, 'window_slot_mapping', None) is not None:
             slot_mapping = attn_metadata.window_slot_mapping.flatten()
+            window_slot_mapping_by_group = getattr(attn_metadata, 'window_slot_mapping_by_group', None)
+            if window_slot_mapping_by_group is not None:
+                # Multiple sliding groups: write through THIS layer's group
+                # rows (each group's table holds its own block ids).
+                slot_mapping = window_slot_mapping_by_group[self.window_group_index].flatten()
         key_cache = None
         value_cache = None
         k_scales = None
@@ -693,6 +705,11 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
             if self.sliding_window and hasattr(attn_metadata, 'window_block_list') \
                     and attn_metadata.window_block_list is not None:
                 block_list = attn_metadata.window_block_list
+                window_block_list_by_group = getattr(attn_metadata, 'window_block_list_by_group', None)
+                if window_block_list_by_group is not None:
+                    # Multiple sliding groups: gather this layer's context
+                    # through its own group's window rows (own block ids).
+                    block_list = window_block_list_by_group[self.window_group_index]
             common_args = self.common_attention_args(block_list, key_cache, value_cache, attn_metadata.block_size,
                                                      k_scales, v_scales)
 
@@ -733,6 +750,11 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
                 _set_fetch_by_id(self.k_cache, True)
                 _set_fetch_by_id(self.v_cache, True)
                 block_list = attn_metadata.window_block_list
+                window_block_list_by_group = getattr(attn_metadata, 'window_block_list_by_group', None)
+                if window_block_list_by_group is not None:
+                    # Multiple sliding groups: only the block ids differ per
+                    # group; groups/usage/mapping/bias stay the shared ones.
+                    block_list = window_block_list_by_group[self.window_group_index]
                 block_groups = attn_metadata.window_block_groups
                 block_mapping = attn_metadata.window_block_mapping
                 attn_bias = attn_metadata.window_attn_bias

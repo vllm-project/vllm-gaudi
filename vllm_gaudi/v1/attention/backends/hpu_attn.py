@@ -82,6 +82,16 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
     mamba_spec_store_indices: Optional[torch.Tensor] = None
     mamba_spec_conv_offsets: Optional[torch.Tensor] = None
     window_block_list: Optional[torch.Tensor] = None
+    # Multi sliding-group window storage (upstream's n:1 grouping splits the
+    # sliding layers into several single-purpose groups; each group's block
+    # table holds its own ids): the per-group window slot mappings and block
+    # id lists, stacked with the group index on dim 0. The remaining window
+    # fields (block groups/usage/mapping/attn bias and the mask frames) are
+    # derived from per-request structure that is identical across sliding
+    # groups, so they stay shared. None when there is at most one sliding
+    # group -- the single-group fields above then carry everything.
+    window_slot_mapping_by_group: Optional[torch.Tensor] = None
+    window_block_list_by_group: Optional[torch.Tensor] = None
     image_seg_ids: Optional[torch.Tensor] = None
     indexer_block_index: Optional[torch.Tensor] = None
 
@@ -113,6 +123,8 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
                               seqlens_offsets_for_blocks=None,
                               window_block_list=None,
                               window_slot_mapping=None,
+                              window_slot_mapping_by_group=None,
+                              window_block_list_by_group=None,
                               image_seg_ids=None):
         return cls(is_prompt=True,
                    block_list=block_list,
@@ -139,6 +151,8 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
                    seqlens_offsets_for_blocks=seqlens_offsets_for_blocks,
                    window_block_list=window_block_list,
                    window_slot_mapping=window_slot_mapping,
+                   window_slot_mapping_by_group=window_slot_mapping_by_group,
+                   window_block_list_by_group=window_block_list_by_group,
                    image_seg_ids=image_seg_ids)
 
     @classmethod
@@ -163,7 +177,9 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
                              indexer_block_index=None,
                              mamba_spec_load_indices=None,
                              mamba_spec_store_indices=None,
-                             mamba_spec_conv_offsets=None):
+                             mamba_spec_conv_offsets=None,
+                             window_slot_mapping_by_group=None,
+                             window_block_list_by_group=None):
         return cls(is_prompt=False,
                    block_mapping=None,
                    alibi_blocks=None,
@@ -177,6 +193,8 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
                    window_block_usage=window_block_usage,
                    window_block_groups=window_block_groups,
                    window_slot_mapping=window_slot_mapping,
+                   window_slot_mapping_by_group=window_slot_mapping_by_group,
+                   window_block_list_by_group=window_block_list_by_group,
                    chunked_block_list=chunked_block_list,
                    chunked_block_usage=chunked_block_usage,
                    chunked_block_groups=chunked_block_groups,
