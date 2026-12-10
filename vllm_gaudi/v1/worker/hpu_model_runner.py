@@ -6070,8 +6070,6 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 # same grid as real traffic, guaranteeing a warmup cache hit.
                 processor_inputs = self._build_raw_image_processor_inputs(processor, modality, count, width, height)
             else:
-                # vllm#57967 moved get_dummy_processor_inputs from the dummy
-                # inputs builder onto the processor as get_dummy_inputs.
                 processor_inputs = processor.get_dummy_inputs(
                     seq_len=self.model_config_copy.max_model_len,
                     mm_counts={modality: count},
