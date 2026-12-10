@@ -20,4 +20,8 @@ def test_inc_patches_gate_linear_like_replicated_linear():
     _apply_inc_patch()
 
     table = get_patched_module_table()
-    assert table[GateLinear.__name__] is table["ReplicatedLinear"]
+    info = table[GateLinear.__name__]
+    # INC from Gaudi SW 1.24.3 on patches GateLinear natively, so the plugin alias is skipped.
+    if info.patched_module.__name__ != "PatchedGateLinear":
+        assert info is table["ReplicatedLinear"]
+    assert info.should_measure_and_quant
