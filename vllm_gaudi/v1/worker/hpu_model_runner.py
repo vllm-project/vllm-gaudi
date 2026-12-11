@@ -6387,6 +6387,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             self.bucketing_manager.skip_decode_block_clamp = (self.attn_block_size != self.block_size
                                                               or self.num_gdn > 0 or self.num_mamba_like_layers > 0
                                                               or self.interleaved_sliding_window)
+            # Gemma4's compiled decode graph is incorrect at padded batch size 1.
+            self.bucketing_manager.min_decode_bs = 2 if self._get_model_type() == "gemma4" else 1
             if self.attn_block_size != self.block_size:
                 self.bucketing_manager.block_size = self.attn_block_size
             try:
