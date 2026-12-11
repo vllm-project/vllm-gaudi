@@ -85,6 +85,8 @@ class HPUBucketingManager():
         # range instead of clamping to 3x physical (see
         # ExponentialBucketingStrategy.get_decode_cfgs).
         self.skip_decode_block_clamp = False
+        # Smallest padded decode batch size; set by the model runner.
+        self.min_decode_bs = 1
         self.num_hpu_blocks = None
         self._fallback_max_ctx = 0
         self.max_model_len = max_model_len
@@ -194,6 +196,7 @@ class HPUBucketingManager():
 
     def generate_decode_buckets(self):
         if self.initialized:
+            min_decode_bs = getattr(self, 'min_decode_bs', 1)
             buckets_from_file = None
             bs_range = []
             query_range = []
@@ -212,6 +215,8 @@ class HPUBucketingManager():
                     skip_decode_block_clamp=getattr(self, 'skip_decode_block_clamp', False))
 
                 bs_range = strategy.get_range(bs_cfg)
+                if min_decode_bs > 1:
+                    bs_range = sorted({max(bs, min_decode_bs) for bs in bs_range})
                 query_range = strategy.get_range(query_cfg)
                 ctx_range = strategy.get_range(ctx_cfg)
 
@@ -227,6 +232,8 @@ class HPUBucketingManager():
                                                    self.max_num_batched_tokens, self.block_size, self.num_hpu_blocks,
                                                    buckets_from_file, self.mamba_chunk_size,
                                                    self.mamba_chunk_size_is_explicit)
+            if min_decode_bs > 1:
+                self.decode_buckets = [b for b in self.decode_buckets if b[0] >= min_decode_bs]
             if self.num_speculative_tokens:
                 # The existing buckets are used as seed decode buckets
                 self.seed_decode_buckets = self.decode_buckets
@@ -302,6 +309,7 @@ class HPUBucketingManager():
 
     def find_decode_bucket(self, batch_size, num_blocks, seed_buckets: bool = False):
         if self.initialized:
+            batch_size = max(batch_size, getattr(self, 'min_decode_bs', 1))
             # Cap num_blocks to the max prepared ctx so that previously-added
             # capped fallback buckets are found on subsequent lookups, avoiding
             # an infinite loop of "was not prepared" warnings.
