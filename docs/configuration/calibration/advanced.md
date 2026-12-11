@@ -24,6 +24,9 @@ Without `-o`, the files are written in place. The source world size is read from
 
 If the model was calibrated with expert parallelism, the per-rank files only hold the experts local to each rank. Unify them with the expert parallel rule, which concatenates the experts of the merged ranks instead of taking the maximum: pass `--expert-parallel` to `run` (the `deepseek` preset enables it), or `--ep` to `unify`.
 
+!!! note
+    Measurement files of different world sizes differ in one slot by design. INC records two outputs of each row-parallel linear layer, such as `o_proj` and `down_proj`: the local result and the result after the all-reduce. A single-card run has no all-reduce, so INC fills the second slot, `outputs[1]`, from an uninitialized placeholder, and it can hold any value, including values above 1e30. INC reads that slot only when `row_parallel_linear_allreduce_quantization` is enabled, which is off by default, so the scales are not affected. Tools that compare measurement files across world sizes, for example a single-card calibration with a unified one, should skip `outputs[1]` of row-parallel layers.
+
 ## Expanding MoE Measurements to Expert Parallel Ranks
 
 For MoE models, such as [DeepSeek-R1](https://huggingface.co/collections/deepseek-ai/deepseek-r1-678e1e131c0169c0bc89728d), you can calibrate once and reuse the results across expert parallel configurations, for example 8, 16, or 32 cards. This process requires:
