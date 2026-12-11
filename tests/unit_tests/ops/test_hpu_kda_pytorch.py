@@ -992,6 +992,56 @@ def test_tag_kda_cache_groups_falls_back_to_module_name_without_prefix():
     assert tagged == {0: 1} and untagged == [] and module.cache_group_idx == 0
 
 
+def test_tag_kda_cache_groups_tolerates_orig_mod_module_paths():
+    # torch.compile's OptimizedModule inserts ``_orig_mod`` segments into named_modules() paths: in the
+    # middle for a wrapped decoder layer (regional compile), at the front for a wrapped model. The group
+    # layer_names keep the unwrapped forms, so the module-path fallback must strip the segments (#1975).
+    groups = [
+        _fake_group(["lm.layers.0.self_attn", "lm.layers.1.self_attn", "lm.layers.5.kda"], mamba=True),
+        _fake_group(["lm.layers.2.self_attn", "lm.layers.3.self_attn", "lm.layers.2.indexer.k_cache"], mamba=True),
+    ]
+    region_wrapped, model_wrapped, unwrapped, nested, kda_leaf, decoy = (types.SimpleNamespace(in_proj_qkvgfab=object())
+                                                                         for _ in range(6))
+    modules = [
+        ("lm.layers.1._orig_mod.self_attn", region_wrapped),
+        ("_orig_mod.lm.layers.2.self_attn", model_wrapped),
+        ("lm.layers.3.self_attn", unwrapped),
+        ("_orig_mod.lm.layers.0._orig_mod.self_attn", nested),
+        ("lm.layers.5._orig_mod.kda", kda_leaf),
+        ("lm.layers.9._orig_mod.self_attn", decoy),
+    ]
+
+    tagged, untagged, unmatched = kda.tag_kda_cache_groups(modules, groups, lambda g: g.kind == "mamba",
+                                                           lambda gid: torch.tensor(gid))
+
+    assert tagged == {0: 3, 1: 2}
+    idx = [int(m.cache_group_idx) for m in (region_wrapped, model_wrapped, unwrapped, nested, kda_leaf)]
+    assert idx == [0, 1, 1, 0, 0]
+    # untagged decoys are reported under the plain name, and leaf names no KDA module claims stay
+    # unmatched instead of breaking the tagging
+    assert untagged == ["lm.layers.9.self_attn"]
+    assert unmatched == ["lm.layers.2.indexer.k_cache"]
+    assert not hasattr(decoy, "cache_group_idx")
+
+
+def test_tag_kda_cache_groups_tags_torch_compiled_layers():
+    # a real torch.compile wrap (issue #1975): the OptimizedModule inserts ``_orig_mod`` into the
+    # named_modules() paths, and additionally forwards attribute lookups, so whether the wrapper
+    # itself is also tagged depends on torch; the wrapped layer must always receive the group index
+    layer = torch.nn.Module()
+    layer.in_proj_qkvgfab = object()
+    model = torch.nn.Module()
+    model.self_attn = torch.compile(layer)
+    groups = [_fake_group(["self_attn"], mamba=True)]
+
+    tagged, untagged, unmatched = kda.tag_kda_cache_groups(model.named_modules(), groups, lambda g: g.kind == "mamba",
+                                                           lambda gid: gid)
+
+    assert set(tagged) == {0}  # the wrapper (attribute forwarding) and the layer, or the layer alone
+    assert untagged == [] and unmatched == []
+    assert layer.cache_group_idx == 0
+
+
 def _unparsable_stack_trace_nodes(layer_forward, layer, hidden_states):
     """Compile with a backend that checks every FX node the way the HPU lowering reads stack traces."""
     from torch.fx.graph import _parse_stack_trace
