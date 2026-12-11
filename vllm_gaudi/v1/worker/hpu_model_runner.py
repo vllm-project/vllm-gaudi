@@ -8852,7 +8852,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         if has_kv_transfer_group():
             # Registers the caches with the KV transfer group.
-            self.kv_connector = get_kv_connector(self.vllm_config, self.get_kv_caches_4D(kv_caches))
+            # The stream copies the opt-in KV checksums to host; without async scheduling any HPU stream does.
+            output_copy_stream = self.async_output_copy_stream or torch.hpu.Stream()
+            self.kv_connector = get_kv_connector(self.vllm_config, self.kv_cache_config,
+                                                 self.get_kv_caches_4D(kv_caches), output_copy_stream)
 
         # TODO: check if this one is needed; for now seems that not
         # if has_mamba:
