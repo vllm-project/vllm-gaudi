@@ -567,7 +567,11 @@ def _engine_config(*, async_scheduling=False, pipeline_parallel_size=1, speculat
                                         pipeline_parallel_size=pipeline_parallel_size),
         compilation_config=SimpleNamespace(custom_ops=[], cudagraph_mode=None, cudagraph_capture_sizes=[], mode=None),
         load_config=SimpleNamespace(device=None),
-        scheduler_config=SimpleNamespace(async_scheduling=async_scheduling, scheduler_cls=None),
+        scheduler_config=SimpleNamespace(async_scheduling=async_scheduling,
+                                         scheduler_cls=None,
+                                         enable_chunked_prefill=True,
+                                         long_prefill_token_threshold=0,
+                                         max_num_batched_tokens=8192),
         speculative_config=speculative_config,
     )
 
@@ -893,3 +897,39 @@ def test_retain_envs_forwards_ray_worker_vars(name):
 @pytest.mark.parametrize("name", ["HOME", "QUANT_CONFIG_BACKUP", "PATH"])
 def test_retain_envs_skips_unrelated_vars(name):
     assert not retain_envs(name)
+
+
+def _pooling_config(*, pooler=True, prefix_caching=True, chunked_prefill=True, batched_tokens=2048, max_len=8192):
+    model_config = SimpleNamespace(pooler_config=SimpleNamespace() if pooler else None,
+                                   max_model_len=max_len,
+                                   is_hybrid=False)
+    return SimpleNamespace(model_config=model_config,
+                           cache_config=SimpleNamespace(enable_prefix_caching=prefix_caching),
+                           scheduler_config=SimpleNamespace(enable_chunked_prefill=chunked_prefill,
+                                                            long_prefill_token_threshold=512,
+                                                            max_num_batched_tokens=batched_tokens))
+
+
+def test_pooling_models_schedule_prompts_whole():
+    """The HPU pooling path cannot take a prefix-cache hit or a chunked-prefill slice (issue #2026)."""
+    cfg = _pooling_config()
+    HpuPlatform._maybe_disable_partial_prefill_for_pooling(cfg)
+    assert not cfg.cache_config.enable_prefix_caching
+    assert not cfg.scheduler_config.enable_chunked_prefill
+    assert cfg.scheduler_config.long_prefill_token_threshold == 0
+    assert cfg.scheduler_config.max_num_batched_tokens == 8192
+
+
+def test_pooling_keeps_larger_batched_token_budget():
+    cfg = _pooling_config(batched_tokens=32768)
+    HpuPlatform._maybe_disable_partial_prefill_for_pooling(cfg)
+    assert cfg.scheduler_config.max_num_batched_tokens == 32768
+
+
+def test_generation_models_keep_prefix_caching_and_chunked_prefill():
+    cfg = _pooling_config(pooler=False)
+    HpuPlatform._maybe_disable_partial_prefill_for_pooling(cfg)
+    assert cfg.cache_config.enable_prefix_caching
+    assert cfg.scheduler_config.enable_chunked_prefill
+    assert cfg.scheduler_config.long_prefill_token_threshold == 512
+    assert cfg.scheduler_config.max_num_batched_tokens == 2048
