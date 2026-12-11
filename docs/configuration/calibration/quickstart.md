@@ -51,7 +51,7 @@ QUANT_CONFIG=<output_dir>/qwen2.5-0.5b-instruct/maxabs_quant_g3.json vllm serve 
 
 ## 4. Check the Manifest
 
-Each finished run, and each dry run, writes `<output_dir>/<model_name>/<device>/calibration_manifest.json`; a failed run leaves none. It records how the scales were produced:
+Each finished run, and each dry run, writes `<output_dir>/<model_name>/<device>/calibration_manifest.json`; a run that fails after the option and model checks leaves none. It records how the scales were produced:
 
 | Key | Content |
 |-----|---------|
@@ -59,7 +59,7 @@ Each finished run, and each dry run, writes `<output_dir>/<model_name>/<device>/
 | `versions` | Installed versions of vLLM, vLLM Hardware Plugin for Intel® Gaudi®, lm-eval, INC, PyTorch, the Habana PyTorch plugin, and transformers, where found. |
 | `status` | `ok` for a completed run, `dry-run` for `--dry-run`. |
 | `model`, `model_name`, `device` | Model argument, output directory name of the model, and device type. |
-| `model_info` | Detected facts: `model_type`, `architectures`, `is_multimodal`, `is_moe`, `num_experts`, `is_encoder_decoder`, `has_chat_template`, and `source` (the library used for detection). |
+| `model_info` | Detected facts: `model_type`, `architectures`, `is_multimodal`, `is_moe`, `num_experts`, `is_encoder_decoder`, `has_chat_template`, `quant_method` (the quantization method of an already quantized checkpoint, otherwise `None`), and `source` (the library used for detection). |
 | `preset` | The resolved preset: blocklist, allowlist, scale method and format, engine arguments, environment, and notes. |
 | `tasks`, `limit`, `num_fewshot`, `apply_chat_template`, `fewshot_as_multiturn` | The lm-eval settings of the MEASURE phase. |
 | `tensor_parallel_size` | The `--tp` of the run. |

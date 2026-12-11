@@ -54,7 +54,7 @@ For a model `Org/Model-Name`, the output directory given with `-o` contains:
 
 `<world>` is the tensor parallel size of the run and `<rank>` goes from `0` to `<world> - 1`. The layout and the config file names are the same as with the deprecated `calibrate_model.sh`, so existing `QUANT_CONFIG` paths keep working.
 
-A run into a directory that already holds a calibration of the same model and device replaces it. First, the tool removes the earlier `calibration_manifest.json`, so a run that fails leaves no manifest. Before the MEASURE phase, the tool removes all `inc_output_hooks_*` files of the earlier run, and before the QUANTIZE phase, the scale files. INC would otherwise keep the earlier scales and compute new ones only for modules that have none.
+A run into a directory that already holds a calibration of the same model and device replaces it. Once the options and the model have passed their checks, the tool first removes the earlier `calibration_manifest.json`, so a run that fails after that point leaves no manifest. A run that stops at one of these checks leaves the earlier calibration as it was. Before the MEASURE phase, the tool removes all `inc_output_hooks_*` files of the earlier run, and before the QUANTIZE phase, the scale files. INC would otherwise keep the earlier scales and compute new ones only for modules that have none.
 
 ## Serving the Calibrated Model
 
@@ -70,7 +70,7 @@ The tensor parallel size must match the world size of the files in `<device>/`: 
 ## Prerequisites
 
 - An Intel® Gaudi® 3 machine with vLLM and vLLM Hardware Plugin for Intel® Gaudi® installed (see [Installation](../../getting_started/installation.md)).
-- The calibration dependencies: `pip install -r calibration/requirements.txt` (`lm_eval>=0.4.12`, `datasets`, `Pillow`, and `ray`, which lm-eval's multimodal vLLM model imports). Do not install `lm_eval[vllm]`, because it replaces the HPU build of vLLM with the one from PyPI.
+- The calibration dependencies: `pip install -r calibration/requirements.txt` (`lm_eval>=0.4.13`, `datasets`, `Pillow`, and `ray`, which lm-eval's multimodal vLLM model imports). Do not install `lm_eval[vllm]`, because it replaces the HPU build of vLLM with the one from PyPI.
 - Access to the model and to the datasets of the lm-eval tasks, either through the Hugging Face Hub or a local cache.
 - Enough HPUs for the tensor parallel size of the run. A model that does not fit on one card needs `--tp`.
 

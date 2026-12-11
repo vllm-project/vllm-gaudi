@@ -73,7 +73,7 @@ The options marked `unset` are written only when given: `--measure-exclude` to t
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--tp` | `1` | Tensor parallel size. |
-| `--expert-parallel` | off (preset) | Enable expert parallelism. Also selects the expert parallel merge rule for `--unify-to-tp` and adds `--enable-expert-parallel` to the printed serve command. The `deepseek` preset enables it; to turn it off, pass `--engine-arg enable_expert_parallel=false`. |
+| `--expert-parallel` | off (preset) | Enable expert parallelism. Also selects the expert parallel merge rule for `--unify-to-tp` and adds `--enable-expert-parallel` to the printed serve command when the served world size is greater than 1. The `deepseek` preset enables it; to turn it off, pass `--engine-arg enable_expert_parallel=false`. |
 | `--batch-size` | `auto` | lm-eval batch size, `auto` or a positive integer. |
 | `--max-num-seqs` | preset (`32`) | vLLM `max_num_seqs`. |
 | `--max-model-len` | preset (`4096` text, `8192` multimodal, `2048` granite4) | vLLM `max_model_len`. |
@@ -177,6 +177,7 @@ is_moe: False
 num_experts: None
 is_encoder_decoder: False
 has_chat_template: True
+quant_method: None
 source: vllm
 ```
 
@@ -291,7 +292,7 @@ The matching quant config:
 }
 ```
 
-`scale_format` is written after `scale_method` when the preset or `--scale-format` sets it. `scale_params`, `device_for_scales`, and `dynamic_quantization` are appended when the matching options are given. `--measure-exclude` is written to the measure config, after `observer`. The `calibration/quantization_config` directory contains further templates that you can pass with `--quant-config` or set as `QUANT_CONFIG` when serving.
+`scale_format` is written after `scale_method` when the preset or `--scale-format` sets it. `scale_params`, `device_for_scales`, and `dynamic_quantization` are appended when the matching options are given. `--measure-exclude` is written to the measure config, after `observer`. The `calibration/quantization_config` directory contains further templates that you can pass with `--quant-config` or set as `QUANT_CONFIG` when serving. The `maxabs_quant_dynamic_quantization*.json` templates read no measurements, so they need no calibration and work only as `QUANT_CONFIG`.
 
 ### Supported Configuration Options
 

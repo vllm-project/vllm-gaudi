@@ -37,7 +37,7 @@ For an end-to-end example tutorial for quantizing a BF16 Llama 3.1 model to FP8 
 To run FP8 inference with vLLM, use the following command:
 
 ```bash
-export QUANT_CONFIG=/path/to/quant/config/inc/meta-llama-3.1-405b-instruct/maxabs_quant_g3.json
+export QUANT_CONFIG=/path/to/quant/config/inc/llama-3.1-405b-instruct/maxabs_quant_g3.json
 vllm serve meta-llama/Llama-3.1-405B-Instruct --dtype bfloat16 --max-model-len  2048 --block-size 128 --max-num-seqs 32 --quantization inc --kv-cache-dtype fp8_inc --tensor-parallel-size 8
 ```
 
@@ -54,7 +54,7 @@ To run offline inference follow these steps:
 1. Set the `QUANT_CONFIG` environment variable to the path of the JSON configuration file generated during calibration.
 
     ```bash
-    export QUANT_CONFIG=/path/to/quant/config/inc/meta-llama-3.1-405b-instruct/maxabs_quant_g3.json
+    export QUANT_CONFIG=/path/to/quant/config/inc/llama-3.1-405b-instruct/maxabs_quant_g3.json
     ```
 
 2. Pass `quantization="inc"` and `kv_cache_dtype="fp8_inc"` as parameters to the `LLM` object.

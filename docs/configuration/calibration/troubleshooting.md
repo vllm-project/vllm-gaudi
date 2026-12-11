@@ -1,11 +1,11 @@
 # Calibration Troubleshooting
 
-When a phase fails, `vllm-gaudi-calibrate` exits with code `1` and names the phase and its log file. The phase logs are in `<output_dir>/<model_name>/<device>/logs/` (`measure.log`, `quantize.log`). They are kept when a run fails and removed after a successful run unless you pass `--keep-logs`. The phase output is also printed to the console. Add `-v` before the command (`vllm-gaudi-calibrate -v run ...`) for debug logging of the tool itself.
+When a phase fails, `vllm-gaudi-calibrate` exits with code `1` and names the phase and, for the MEASURE and QUANTIZE phases, its log file. The phase logs are in `<output_dir>/<model_name>/<device>/logs/` (`measure.log`, `quantize.log`). They are kept when a run fails and removed after a successful run unless you pass `--keep-logs`. The phase output is also printed to the console. Add `-v` before the command (`vllm-gaudi-calibrate -v run ...`) for debug logging of the tool itself.
 
 ## Measurement Files Are Missing
 
 ```text
-The measure phase did not write [...] in <output_dir>/<model_name>/<device>. INC writes them from finalize_calibration when the engine shuts down cleanly; check the measure log for an engine crash.
+The measure phase did not write [...] in <output_dir>/<model_name>/<device>. INC writes them from finalize_calibration when the engine shuts down cleanly; check the measure log for an engine crash. Directory contents: [...]
 ```
 
 Before the MEASURE phase, the tool removes the files of an earlier run. After it, the tool checks that every rank wrote `inc_output_hooks_maxabs_<rank>_<world>.json`, `.npz`, and `_mod_list.json`. INC writes these files from `finalize_calibration`, which runs only when the engine shuts down cleanly. If they are missing:
@@ -109,5 +109,5 @@ If every rank logs its `world_size` with `backend=hccl` and the measure phase th
 | `<N> experts do not split evenly across <M> ranks` | Choose an expert parallel size that divides the number of experts. |
 | `<file>: a dynamic_quantization config reads no measurements and needs no calibration; set it as QUANT_CONFIG when serving` | A config with `"dynamic_quantization": true` and no `dump_stats_path`, such as the `maxabs_quant_dynamic_quantization*.json` templates, was passed with `--measure-config` or `--quant-config`. Dynamic quantization computes the scales at runtime, so serve with the file as `QUANT_CONFIG` without calibrating. |
 | `Unsupported HPU device ...` | Calibration supports Intel® Gaudi® 2 and Intel® Gaudi® 3. |
-| `Cannot detect the HPU (...); pass --device g2 or --device g3` | The device is detected from the HPU by default. On a host without an HPU, pass `--device` to `print-config` or to `run --dry-run`. |
+| `Cannot detect the HPU (...); pass --device g2 or --device g3` | The device is detected from the HPU by default. On a host without an HPU, pass `--device` to `print-config` or to `run --dry-run`, and `--no-device` to `detect`. |
 | `<dir> holds a finished calibration, which a dry run would change without recalibrating` | A dry run writes the configs, and the quant config is the one that serving uses. Preview with `print-config`, or dry-run into another output directory. |
