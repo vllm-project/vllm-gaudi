@@ -1625,6 +1625,129 @@ def rebias_uint4b8_to_int4_(packed: torch.Tensor) -> torch.Tensor:
         return packed.bitwise_xor_(_UINT4B8_TO_INT4_XOR)
 
 
+# The graph compiler reads its boolean variables as on only for these values.
+_GC_ENV_TRUE = ("1", "true", "True")
+
+# FP8 E4M3 (Gaudi3 FP8_143) maximum and the largest int4 code magnitude: the FP8
+# dequant writes q * scale / w with |q| <= 8, so w must keep 8 * max|scale| / w <= 448.
+_FP8_E4M3_MAX = 448.0
+_INT4_ABS_MAX = 8.0
+_WSCALE_MODES = ("layer", "model")
+# w that vllm-gaudi itself exported to PT_HPU_MOE_INT4_FP8_WSCALE (model mode on a bridge
+# without fp8_weight_scale), and the (op, w13 scales, w2 scales) divided by it. The value is
+# process-wide, so a later model in the same process (a drafter) shares it, and raises it when
+# its own scales need more.
+_AUTO_WSCALE_EXPORTED: Optional[float] = None
+_AUTO_WSCALE_EXPORTED_OPS: list = []
+
+
+def int4_moe_fp8_weight_scale_mode() -> Optional[Union[float, str]]:
+    """How the constant FP8 weight scale w of the W4A8 int4 MoE path is chosen.
+
+    With PT_HPU_MOE_INT4_FP8_GEMM=1 the graph compiler dequantizes the int4 experts
+    of mixture_of_experts.int4_fused_weights to FP8 and runs FP8 GEMMs. With a
+    constant w it uses one FP8 weight scale for every expert of a layer instead of
+    computing one per expert in the graph, and it reads the group scales as already
+    divided by w, so the load divides them.
+
+    Returns None when no constant w is used (FP8 path off, or
+    VLLM_HPU_INT4_FP8_WSCALE_MODE=off: per-expert scales in the graph); a float when
+    PT_HPU_MOE_INT4_FP8_WSCALE=<w> sets w by hand; otherwise "layer" (default: one w
+    per MoE layer, computed from its group scales) or "model" (one w for the model).
+    """
+    if os.environ.get("PT_HPU_MOE_INT4_FP8_GEMM") not in _GC_ENV_TRUE:
+        return None
+    raw = os.environ.get("PT_HPU_MOE_INT4_FP8_WSCALE")
+    if raw is not None and float(raw) != _AUTO_WSCALE_EXPORTED:
+        # Parsed the way the graph compiler parses it: w <= 0 turns the constant scale off there.
+        w = float(raw)
+        if not w > 0:
+            return None
+        if math.isinf(w) or math.frexp(w)[0] != 0.5:
+            raise ValueError(f"PT_HPU_MOE_INT4_FP8_WSCALE={raw!r} must be a power of two, so that dividing "
+                             "the int4 group scales by it at load time is exact")
+        return w
+    mode = os.environ.get("VLLM_HPU_INT4_FP8_WSCALE_MODE", "layer").strip().lower()
+    if mode in ("off", "none", "0", "false"):
+        return None
+    if mode not in _WSCALE_MODES:
+        raise ValueError(f"VLLM_HPU_INT4_FP8_WSCALE_MODE={mode!r}: expected one of {_WSCALE_MODES} or 'off'")
+    return mode
+
+
+def int4_moe_fp8_weight_scale_for(amax: float) -> float:
+    """The smallest power of two w with 8 * amax / w <= 448 (no FP8 saturation, exact division)."""
+    if not (amax > 0 and math.isfinite(amax)):
+        raise ValueError(f"int4 MoE group scales must have a finite positive maximum, got {amax}")
+    return 2.0**math.ceil(math.log2(_INT4_ABS_MAX * amax / _FP8_E4M3_MAX))
+
+
+def int4_moe_check_fp8_weight_scale(amax: float, w: float, what: str) -> None:
+    """Refuse a w under which the largest dequantized weight would saturate FP8."""
+    if _INT4_ABS_MAX * amax / w > _FP8_E4M3_MAX:
+        raise ValueError(f"{what}: FP8 weight scale {w:g} saturates FP8: the largest dequantized weight "
+                         f"8 * {amax:g} / {w:g} = {_INT4_ABS_MAX * amax / w:g} exceeds {_FP8_E4M3_MAX:g}; "
+                         f"the smallest safe power of two is {int4_moe_fp8_weight_scale_for(amax):g}")
+
+
+def int4_moe_supports_fp8_weight_scale() -> bool:
+    """Whether the bridge's int4_fused_weights overload takes fp8_weight_scale (a w per call)."""
+    schema = _int4_moe_schema()
+    return schema is not None and any(arg.name == "fp8_weight_scale" for arg in schema.arguments)
+
+
+def finalize_int4_moe_fp8_weight_scale(model: torch.nn.Module) -> Optional[float]:
+    """Model mode: one w for all MoE layers whose group scales are still undivided.
+
+    Called once the model is loaded and on the device, before any graph compiles.
+    Divides the pending group scales by the common w and hands w to every layer;
+    on a bridge without fp8_weight_scale, it exports w to PT_HPU_MOE_INT4_FP8_WSCALE
+    instead, which the graph compiler reads when it compiles. Returns w, or None
+    when no layer is pending.
+    """
+    global _AUTO_WSCALE_EXPORTED
+    ops = [m for m in model.modules() if isinstance(m, VllmMixtureOfExpertsOpWNA16) and m._int4_fp8_pending is not None]
+    if not ops:
+        return None
+    amax = max(op._int4_fp8_pending[0] for op in ops)
+    w = int4_moe_fp8_weight_scale_for(amax)
+    per_call = int4_moe_supports_fp8_weight_scale()
+    raised = False
+    with torch.no_grad():
+        if not per_call and _AUTO_WSCALE_EXPORTED is not None:
+            # The process-wide value is already in use by an earlier model (graphs are not
+            # compiled yet). Keep it when it is enough; otherwise raise it and rescale the
+            # layers divided before, which stays exact: the ratio of two powers of two is one.
+            if w <= _AUTO_WSCALE_EXPORTED:
+                w = _AUTO_WSCALE_EXPORTED
+            else:
+                ratio = _AUTO_WSCALE_EXPORTED / w
+                for op, w13_scale, w2_scale in _AUTO_WSCALE_EXPORTED_OPS:
+                    w13_scale.mul_(ratio)
+                    w2_scale.mul_(ratio)
+                    op.fp8_weight_scale = w
+                    op._cache_weight_lists()
+                raised = True
+        for op in ops:
+            _, w13_scale, w2_scale = op._int4_fp8_pending
+            w13_scale.mul_(1.0 / w)  # exact: w is a power of two
+            w2_scale.mul_(1.0 / w)
+            op.fp8_weight_scale = w
+            op._int4_fp8_pending = None
+            op._cache_weight_lists()
+            if not per_call:
+                _AUTO_WSCALE_EXPORTED_OPS.append((op, w13_scale, w2_scale))
+    if not per_call:
+        os.environ["PT_HPU_MOE_INT4_FP8_WSCALE"] = repr(w)
+        _AUTO_WSCALE_EXPORTED = w
+    # vLLM installs handlers on the "vllm" logger tree only, so log under it.
+    logging.getLogger("vllm.gaudi.int4_moe").warning(
+        "WNA16 MoE: W4A8 int4 path with one FP8 weight scale %g for %d MoE layers (max group scale %g)%s%s.", w,
+        len(ops), amax, "" if per_call else ", exported to PT_HPU_MOE_INT4_FP8_WSCALE",
+        f", raised for all {len(_AUTO_WSCALE_EXPORTED_OPS)} layers so far" if raised else "")
+    return w
+
+
 class VllmMixtureOfExpertsOpWNA16(torch.nn.Module):
     """ Mixture of Experts for compressed int4 WNA16
 
@@ -1657,6 +1780,12 @@ class VllmMixtureOfExpertsOpWNA16(torch.nn.Module):
         # kernel. convert_from_uint4 would then decode them wrongly, so the bf16
         # dequant path must refuse to run.
         self.codes_signed = False
+        # Constant FP8 weight scale w of the W4A8 path, 0 = none. The group scales
+        # are divided by it at load; it goes to the kernel when the bridge takes it.
+        self.fp8_weight_scale = 0.0
+        # Model mode: (max group scale, w13 scales, w2 scales) until
+        # finalize_int4_moe_fp8_weight_scale divides them by the common w.
+        self._int4_fp8_pending: Optional[tuple] = None
         self._cached_int4: Optional[tuple] = None
         if MAX_EXPERTS_PER_SLICE > 0:
             max_expert_per_slice = MAX_EXPERTS_PER_SLICE
@@ -1756,6 +1885,11 @@ class VllmMixtureOfExpertsOpWNA16(torch.nn.Module):
         # Passed only when non-gated, so gated layers keep working on bridges
         # whose int4_fused_weights has no is_gated argument.
         extra = {} if self.is_gated else {"is_gated": False}
+        if self._int4_fp8_pending is not None:
+            raise RuntimeError("WNA16 MoE: the int4 group scales still wait for the model-wide FP8 weight scale; "
+                               "finalize_int4_moe_fp8_weight_scale must run after the model is loaded")
+        if self.fp8_weight_scale > 0 and int4_moe_supports_fp8_weight_scale():
+            extra["fp8_weight_scale"] = self.fp8_weight_scale
 
         def call(lo, hi, sl):
             return torch.ops.hpu.mixture_of_experts.int4_fused_weights(

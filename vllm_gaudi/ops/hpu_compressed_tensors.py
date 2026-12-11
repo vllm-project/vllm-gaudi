@@ -52,7 +52,10 @@ import vllm_gaudi.extension.ops as hpu_ops
 from vllm_gaudi import envs
 from vllm_gaudi.extension.scales import ConvertScaleToHwAligned
 from vllm_gaudi.extension.ops import (VllmMixtureOfExpertsOpFP8, VllmMixtureOfExpertsOpFP8PerChannel,
-                                      VllmMixtureOfExpertsOpWNA16, int4_moe_supports_non_gated, rebias_uint4b8_to_int4_)
+                                      VllmMixtureOfExpertsOpWNA16, int4_moe_check_fp8_weight_scale,
+                                      int4_moe_fp8_weight_scale_for, int4_moe_fp8_weight_scale_mode,
+                                      int4_moe_supports_fp8_weight_scale, int4_moe_supports_non_gated,
+                                      rebias_uint4b8_to_int4_)
 from vllm_gaudi.extension.runtime import get_config
 from vllm_gaudi.ops.hpu_fused_moe import (
     _normalize_moe_activation,
@@ -791,6 +794,8 @@ _NATIVE_NON_GATED_INT4_ACTIVATIONS = frozenset({"relu2"})
 class HPUCompressedTensorsWNA16MoEMethod(CompressedTensorsWNA16MarlinMoEMethod):
     _nongated_logged: bool = False
     _int4_path_logged: bool = False
+    _int4_fp8_wscale_logged: bool = False
+    _int4_fp8_wscale_fallback_logged: bool = False
 
     def __init__(
         self,
@@ -841,6 +846,74 @@ class HPUCompressedTensorsWNA16MoEMethod(CompressedTensorsWNA16MarlinMoEMethod):
             # nibble-wise, so e.g. w8a16 must stay on the dequant path.
             return f"{self.num_bits}-bit weights; int4_fused_weights is 4-bit only"
         return None
+
+    def _int4_fp8_refusal(self, layer: torch.nn.Module) -> Optional[str]:
+        """Why this layer cannot take a constant FP8 weight scale, or None.
+
+        The graph compiler applies the constant scale only to layers it runs in FP8:
+        Gaudi3, static shapes, symmetric weights with groups of 32, 64 or 128 along the
+        input dim and bf16 scales. Any other layer stays on the bf16 path and would read
+        divided scales as they are. Static shapes are the caller's responsibility.
+        """
+        hw = get_config().hw
+        if hw != "gaudi3":
+            return f"the FP8 path is Gaudi3 only, this is {hw}"
+        if self.strategy != "group" or self.group_size not in (32, 64, 128):
+            return f"the FP8 path needs groups of 32, 64 or 128, got {self.strategy} with group {self.group_size}"
+        if {layer.w13_weight_scale.dtype, layer.w2_weight_scale.dtype} != {torch.bfloat16}:
+            return (f"the FP8 path needs bf16 scales, got {layer.w13_weight_scale.dtype} and "
+                    f"{layer.w2_weight_scale.dtype}")
+        return None
+
+    def _setup_int4_fp8_weight_scale(self, layer: torch.nn.Module) -> None:
+        """Choose the constant FP8 weight scale w of the W4A8 int4 MoE path and divide the group scales by it.
+
+        w is the smallest power of two that keeps 8 * max|scale| / w within FP8 (448),
+        so the division is exact and nothing saturates. Layer mode (default) uses the
+        max of this layer and passes w to the kernel per call; model mode, and layer
+        mode on a bridge without fp8_weight_scale, leave the scales for
+        finalize_int4_moe_fp8_weight_scale, which uses one w for the whole model.
+        PT_HPU_MOE_INT4_FP8_WSCALE=<w> sets w by hand.
+        """
+        mode = int4_moe_fp8_weight_scale_mode()
+        if mode is None:
+            return
+        manual = isinstance(mode, float)
+        why = self._int4_fp8_refusal(layer)
+        if why:
+            if manual:
+                # The graph compiler reads the flag process-wide; refuse what can be checked here
+                # instead of loading a layer it might treat differently.
+                raise RuntimeError(f"WNA16 MoE: PT_HPU_MOE_INT4_FP8_WSCALE is set, but this layer cannot run the "
+                                   f"W4A8 int4 path ({why}); unset it or PT_HPU_MOE_INT4_FP8_GEMM.")
+            # Not divided and no w: the graph compiler runs the layer with its own scales.
+            if not HPUCompressedTensorsWNA16MoEMethod._int4_fp8_wscale_logged:
+                HPUCompressedTensorsWNA16MoEMethod._int4_fp8_wscale_logged = True
+                logger.warning("WNA16 MoE: no constant FP8 weight scale for this layer (%s).", why)
+            return
+        with torch.no_grad():
+            amax = max(layer.w13_weight_scale.abs().max().item(), layer.w2_weight_scale.abs().max().item())
+        per_call = int4_moe_supports_fp8_weight_scale()
+        if mode == "model" or (mode == "layer" and not per_call):
+            if mode == "layer" and not HPUCompressedTensorsWNA16MoEMethod._int4_fp8_wscale_fallback_logged:
+                HPUCompressedTensorsWNA16MoEMethod._int4_fp8_wscale_fallback_logged = True
+                logger.warning("WNA16 MoE: this bridge's int4_fused_weights takes no fp8_weight_scale, so the "
+                               "W4A8 FP8 weight scale is one value for the whole model instead of one per layer.")
+            layer.moe_op._int4_fp8_pending = (amax, layer.w13_weight_scale, layer.w2_weight_scale)
+            return
+        w = mode if manual else int4_moe_fp8_weight_scale_for(amax)
+        int4_moe_check_fp8_weight_scale(amax, w, f"WNA16 MoE ({'PT_HPU_MOE_INT4_FP8_WSCALE' if manual else 'layer'})")
+        inv = 1.0 / w  # exact, w is a power of two
+        with torch.no_grad():
+            layer.w13_weight_scale.mul_(inv)
+            layer.w2_weight_scale.mul_(inv)
+        layer.moe_op.fp8_weight_scale = w
+        if not HPUCompressedTensorsWNA16MoEMethod._int4_fp8_wscale_logged:
+            HPUCompressedTensorsWNA16MoEMethod._int4_fp8_wscale_logged = True
+            logger.warning(
+                "WNA16 MoE: W4A8 int4 path with a constant FP8 weight scale %s; group scales divided by "
+                "it at load (first layer: %g, max group scale %g).", "set by hand" if manual else "per layer", w, amax)
+        logger.debug("WNA16 MoE: FP8 weight scale %g (max group scale %g)", w, amax)
 
     def _use_native_non_gated(self, layer: torch.nn.Module) -> bool:
         """Whether non-gated experts can run on the native int4 kernel with is_gated=False.
@@ -1097,6 +1170,7 @@ class HPUCompressedTensorsWNA16MoEMethod(CompressedTensorsWNA16MarlinMoEMethod):
             # refuses it from now on (codes_signed).
             rebias_uint4b8_to_int4_(layer.w13_weight_packed)
             rebias_uint4b8_to_int4_(layer.w2_weight_packed)
+            self._setup_int4_fp8_weight_scale(layer)
             layer.moe_op.codes_signed = True
             layer.moe_op._cache_weight_lists()
         else:
