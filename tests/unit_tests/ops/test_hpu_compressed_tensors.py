@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import logging
 import os
+import weakref
 
 import pytest
 import torch
@@ -21,6 +23,7 @@ from vllm_gaudi.extension.ops import int4_moe_native_available, rebias_uint4b8_t
 from vllm.model_executor.layers.quantization.utils.quant_utils import pack_quantized_values_into_int32
 from vllm.scalar_type import scalar_types
 from vllm.forward_context import ForwardContext, override_forward_context
+from vllm.config import get_current_vllm_config
 from safetensors import safe_open
 
 
@@ -638,7 +641,7 @@ def test_int4_moe_check_fp8_weight_scale():
         hpu_ext_ops.int4_moe_check_fp8_weight_scale(0.0884, 2.0**-10, "test")  # 724
 
 
-def _int4_fp8_moe_layer(monkeypatch, hw="gaudi3"):
+def _int4_fp8_moe_layer(monkeypatch, hw="gaudi3", fresh=False):
     """A WNA16 MoE layer with reference weights, before process_weights_after_loading."""
     if not int4_moe_native_available():
         pytest.skip("this Habana PyTorch bridge has no mixture_of_experts.int4_fused_weights")
@@ -646,6 +649,9 @@ def _int4_fp8_moe_layer(monkeypatch, hw="gaudi3"):
     monkeypatch.setattr(hpu_ext_ops, "_AUTO_WSCALE_EXPORTED", None)
     monkeypatch.setenv("PT_HPU_MOE_INT4_FP8_GEMM", "1")
     monkeypatch.delenv("PT_HPU_MOE_INT4_FP8_WSCALE", raising=False)  # restored after the test, also if exported
+    if fresh:
+        # A second MoE layer in the same test: vLLM registers each under its (empty) name.
+        get_current_vllm_config().compilation_config.static_forward_context.clear()
     oot_op = create_fused_moe(_wna16_moe_quant_config(actorder='weight')).to("hpu")
     experts = oot_op.routed_experts
     _load_moe_wna16_reference_weights(experts)
@@ -765,6 +771,220 @@ def test_finalize_int4_moe_fp8_weight_scale_shares_exported(monkeypatch):
         assert op.fp8_weight_scale == 2.0**-9
     torch.testing.assert_close(m13, m13_0 / 2.0**-9, atol=0, rtol=0)  # rescaled exactly, as if divided by 2^-9
     torch.testing.assert_close(b13, b13_0 / 2.0**-9, atol=0, rtol=0)
+
+
+def _packed_parts(experts, name):
+    """Split a packed [E, K + 4 * G, N / 8] weight into its code rows and its scales as [E, G, N] bf16."""
+    packed = getattr(experts, f"{name}_weight_packed").data
+    scale = getattr(experts, f"{name}_weight_scale").data
+    e, g, n = scale.shape
+    k = packed.shape[1] - 4 * g
+    tail = packed[:, k:, :].cpu().contiguous().view(torch.bfloat16).reshape(e, g, n)
+    return packed[:, :k, :], tail
+
+
+@pytest.mark.parametrize("per_call", [True, False])
+def test_compressed_tensors_wna16_moe_method_packed_scales(default_vllm_config: None, dist_init, monkeypatch, per_call):
+    """PT_HPU_MOE_INT4_FP8_PACKED_SCALES: the divided scales follow the codes in one tensor per expert, once w is final.
+    """
+    monkeypatch.delenv("VLLM_HPU_INT4_FP8_WSCALE_MODE", raising=False)
+    monkeypatch.setattr(hpu_ct, "int4_moe_supports_fp8_weight_scale", lambda: per_call)
+    monkeypatch.setattr(hpu_ext_ops, "int4_moe_supports_fp8_weight_scale", lambda: per_call)
+    monkeypatch.setattr(hpu_ext_ops, "_AUTO_WSCALE_EXPORTED_OPS", [])
+    # Reference: the same layer without packing.
+    monkeypatch.delenv("PT_HPU_MOE_INT4_FP8_PACKED_SCALES", raising=False)
+    ref_op, ref, _, _, _ = _int4_fp8_moe_layer(monkeypatch)
+    ref.quant_method.process_weights_after_loading(ref)
+    hpu_ext_ops.finalize_int4_moe_fp8_weight_scale(ref_op)
+    monkeypatch.setenv("PT_HPU_MOE_INT4_FP8_PACKED_SCALES", "1")
+    oot_op, experts, _, _, _ = _int4_fp8_moe_layer(monkeypatch, fresh=True)
+    # Code rows after the load-time repack ([E, K, N / 8]), as in the reference layer.
+    k13, k2 = ref.w13_weight_packed.shape[1], ref.w2_weight_packed.shape[1]
+    experts.quant_method.process_weights_after_loading(experts)
+    if not per_call:
+        # Model mode: packed only after finalize divided the scales.
+        assert experts.w13_weight_packed.shape[1] == k13
+        hpu_ext_ops.finalize_int4_moe_fp8_weight_scale(oot_op)
+    assert experts.moe_op.fp8_weight_scale == ref.moe_op.fp8_weight_scale > 0
+    for name, k in (("w13", k13), ("w2", k2)):
+        codes, tail = _packed_parts(experts, name)
+        assert codes.shape[1] == k
+        torch.testing.assert_close(codes, getattr(ref, f"{name}_weight_packed").data, atol=0, rtol=0)
+        torch.testing.assert_close(tail, getattr(ref, f"{name}_weight_scale").data.cpu(), atol=0, rtol=0)
+    # The per-expert views the op hands to the kernel are the packed rows.
+    assert experts.moe_op.w13_list[0].weight_packed.shape[0] == experts.w13_weight_packed.shape[1]
+    assert experts.moe_op._cached_int4[0][0].data_ptr() == experts.w13_weight_packed.data[0].data_ptr()
+
+
+def test_finalize_int4_moe_fp8_weight_scale_raise_refreshes_packed(default_vllm_config: None, dist_init, monkeypatch):
+    """A later model that raises the shared w rescales the scales already packed, too."""
+    monkeypatch.setattr(hpu_ext_ops, "_AUTO_WSCALE_EXPORTED_OPS", [])
+    monkeypatch.setattr(hpu_ct, "int4_moe_supports_fp8_weight_scale", lambda: False)
+    monkeypatch.setattr(hpu_ext_ops, "int4_moe_supports_fp8_weight_scale", lambda: False)
+    monkeypatch.setenv("VLLM_HPU_INT4_FP8_WSCALE_MODE", "model")
+    monkeypatch.setenv("PT_HPU_MOE_INT4_FP8_PACKED_SCALES", "1")
+    oot_op, experts, _, _, amax = _int4_fp8_moe_layer(monkeypatch)
+    experts.quant_method.process_weights_after_loading(experts)
+    w = hpu_ext_ops.finalize_int4_moe_fp8_weight_scale(oot_op)
+    big, _, _ = _pending_wna16_op(amax * 4, monkeypatch)  # a drafter that needs a 4x larger w
+    assert hpu_ext_ops.finalize_int4_moe_fp8_weight_scale(torch.nn.ModuleList([big])) == 4 * w
+    assert experts.moe_op.fp8_weight_scale == 4 * w
+    for name in ("w13", "w2"):
+        _, tail = _packed_parts(experts, name)
+        torch.testing.assert_close(tail, getattr(experts, f"{name}_weight_scale").data.cpu(), atol=0, rtol=0)
+
+
+class _PackableLayer(torch.nn.Module):
+    """w13/w2 codes [E, K, N / 8] int32 and scales [E, K / 128, N] bf16, as after the load-time repack."""
+
+    def __init__(self, n13, n2, k13=512, k2=256, group=128, experts=2):
+        super().__init__()
+        for name, k, n in (("w13", k13, n13), ("w2", k2, n2)):
+            codes = torch.randint(-2**31, 2**31 - 1, (experts, k, n // 8), dtype=torch.int32)
+            setattr(self, f"{name}_weight_packed", torch.nn.Parameter(codes, requires_grad=False))
+            scale = (torch.rand(experts, k // group, n) + 0.5).to(torch.bfloat16)
+            setattr(self, f"{name}_weight_scale", torch.nn.Parameter(scale, requires_grad=False))
+
+
+class _Records(logging.Handler):
+
+    def __init__(self):
+        super().__init__(logging.WARNING)
+        self.messages = []
+
+    def emit(self, record):
+        self.messages.append(record.getMessage())
+
+
+@pytest.mark.parametrize(
+    "n13, n2, align, packed",
+    [
+        (256, 512, None, False),  # non-gated w1 at I = 256 (create_fused_moe sizes): the failing shape
+        (512, 512, None, True),  # gated w13 (2I) at I = 256
+        (768, 512, None, False),  # N % 256 == 0 is not enough for the *_hf8_packed ISA
+        (512, 768, None, False),  # w2 alone keeps the whole layer plain too
+        (1024, 512, "512", True),
+        (256, 512, "128", True),  # tpc_kernels with the *_hf8_packedq ISAs
+        (640, 896, "128", True),
+        (192, 512, "128", False),
+    ])
+def test_wna16_packed_scales_n_align(monkeypatch, n13, n2, align, packed):
+    """A layer is packed only when the output width N of both w13 and w2 fits the packed dequant ISA."""
+    if align is None:
+        monkeypatch.delenv("PT_HPU_MOE_INT4_FP8_PACKED_SCALES_N_ALIGN", raising=False)
+    else:
+        monkeypatch.setenv("PT_HPU_MOE_INT4_FP8_PACKED_SCALES_N_ALIGN", align)
+    monkeypatch.setattr(hpu_ext_ops.VllmMixtureOfExpertsOpWNA16, "_packed_logged", True)
+    monkeypatch.setattr(hpu_ext_ops.VllmMixtureOfExpertsOpWNA16, "_packed_skip_logged", False)
+    records = _Records()
+    log = logging.getLogger("vllm.gaudi.int4_moe")
+    log.addHandler(records)
+    try:
+        for _ in range(2):  # two layers of the same shape: one warning per process
+            op = hpu_ext_ops.VllmMixtureOfExpertsOpWNA16(2, 0, 1, native_int4=True)
+            monkeypatch.setattr(op, "bind_expert_weights", lambda layer: None)
+            layer = _PackableLayer(n13, n2)
+            before = {name: getattr(layer, f"{name}_weight_packed").data.clone() for name in ("w13", "w2")}
+            op.fp8_weight_scale = 2.0**-8
+            op._pack_layer = weakref.ref(layer)
+            op.pack_scales_into_codes()
+            op.refresh_packed_scales()
+            if packed:
+                assert op._packed_code_rows == (512, 256)
+                for name, groups in (("w13", 4), ("w2", 2)):
+                    codes, tail = _packed_parts(layer, name)
+                    assert getattr(layer, f"{name}_weight_packed").shape[1] == before[name].shape[1] + 4 * groups
+                    torch.testing.assert_close(codes, before[name], atol=0, rtol=0)
+                    torch.testing.assert_close(tail, getattr(layer, f"{name}_weight_scale").data, atol=0, rtol=0)
+            else:
+                assert op._packed_code_rows is None
+                for name in ("w13", "w2"):
+                    torch.testing.assert_close(getattr(layer, f"{name}_weight_packed").data,
+                                               before[name],
+                                               atol=0,
+                                               rtol=0)
+    finally:
+        log.removeHandler(records)
+    skipped = [m for m in records.messages if "NOT packed" in m]
+    assert len(skipped) == (0 if packed else 1), records.messages
+    if not packed:
+        assert f"w13 N={n13}, w2 N={n2}" in skipped[0]
+
+
+def test_wna16_packed_scales_n_align_rejects_other_values(monkeypatch):
+    monkeypatch.setenv("PT_HPU_MOE_INT4_FP8_PACKED_SCALES_N_ALIGN", "64")
+    with pytest.raises(ValueError, match="expected 128, 256 or 512"):
+        hpu_ext_ops.int4_moe_packed_scales_n_align()
+
+
+@pytest.mark.parametrize("gated", [True, False], ids=["gated", "non_gated"])
+def test_compressed_tensors_wna16_moe_method_packed_scales_small_n(default_vllm_config: None, dist_init, monkeypatch,
+                                                                   gated):
+    """At create_fused_moe sizes (H=512, I=256) a gated layer is packed (w13 N = 2I = 512), a non-gated one is not
+    (w1 N = I = 256, which the packed dequant glue refuses), and the non-gated one keeps its plain code rows."""
+    monkeypatch.setattr(hpu_ext_ops, "int4_moe_native_available", lambda: True)
+    monkeypatch.setattr(hpu_ct, "int4_moe_supports_non_gated", lambda: True)
+    monkeypatch.setattr(hpu_ct, "get_config", lambda: SimpleNamespace(wna16_native_int4_moe=True, hw="gaudi3"))
+    monkeypatch.setattr(hpu_ext_ops, "MAX_EXPERTS_PER_SLICE", -1)
+    monkeypatch.setattr(hpu_ext_ops, "_AUTO_WSCALE_EXPORTED_OPS", [])
+    monkeypatch.delenv("VLLM_HPU_INT4_FP8_WSCALE_MODE", raising=False)
+    monkeypatch.delenv("PT_HPU_MOE_INT4_FP8_PACKED_SCALES_N_ALIGN", raising=False)
+    monkeypatch.setenv("PT_HPU_MOE_INT4_FP8_GEMM", "1")
+    monkeypatch.setenv("PT_HPU_MOE_INT4_FP8_WSCALE", "0.00390625")
+    monkeypatch.setenv("PT_HPU_MOE_INT4_FP8_PACKED_SCALES", "1")
+    hidden, intermediate, group = 512, 256, 128  # create_fused_moe sizes
+    if gated:
+        oot_op = create_fused_moe(_wna16_moe_quant_config()).to("hpu")
+    else:
+        oot_op = create_fused_moe(_wna16_moe_quant_config(),
+                                  activation="relu2_no_mul",
+                                  ckpt_names=("up_proj", "down_proj", None)).to("hpu")
+    experts = oot_op.routed_experts
+    w13_rows = 2 * intermediate if gated else intermediate
+    assert experts.w13_weight_packed.shape[1] == w13_rows
+    experts.w13_weight_packed.data.copy_(
+        torch.randint(-2**31, 2**31 - 1, experts.w13_weight_packed.shape, dtype=torch.int32))
+    experts.w13_weight_scale.data.fill_(0.01)
+    experts.w2_weight_packed.data.copy_(
+        torch.randint(-2**31, 2**31 - 1, experts.w2_weight_packed.shape, dtype=torch.int32))
+    experts.w2_weight_scale.data.fill_(0.01)
+    experts.quant_method.process_weights_after_loading(experts)
+
+    op = experts.moe_op
+    assert op.native_int4 and op.fp8_weight_scale == 2.0**-8
+    # After the repack: [E, K, N / 8] (+ 4 * K / group scale rows when packed).
+    assert experts.w13_weight_packed.shape[2] * 8 == w13_rows
+    assert experts.w2_weight_packed.shape[2] * 8 == hidden
+    extra13, extra2 = (4 * hidden // group, 4 * intermediate // group) if gated else (0, 0)
+    assert experts.w13_weight_packed.shape[1] == hidden + extra13
+    assert experts.w2_weight_packed.shape[1] == intermediate + extra2
+    assert op._packed_code_rows == ((hidden, intermediate) if gated else None)
+    assert op.w13_list[0].weight_packed.shape[0] == hidden + extra13
+    if gated:
+        _, tail = _packed_parts(experts, "w13")
+        torch.testing.assert_close(tail, experts.w13_weight_scale.data.cpu(), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(os.environ.get("VLLM_TEST_INT4_PACKED_KERNELS") != "1",
+                    reason="needs a graph compiler and tpc_kernels with the packed-scales W4A8 dequant")
+def test_compressed_tensors_wna16_moe_method_packed_scales_matches_unpacked(default_vllm_config: None, dist_init,
+                                                                            monkeypatch):
+    """With the packed-scales kernels installed, the packed layer gives bitwise the output of the unpacked one."""
+    monkeypatch.delenv("VLLM_HPU_INT4_FP8_WSCALE_MODE", raising=False)
+    monkeypatch.setattr(hpu_ext_ops, "_AUTO_WSCALE_EXPORTED_OPS", [])
+    hidden_states, router_logits, _ = _load_moe_wna16_reference_io()
+    # The graph compiler variables (W4A8 path, FP8 weight scale) are not part of the bridge's
+    # recipe cache key, so a graph of the same shapes compiled by an earlier test (the bf16-dequant
+    # int4 path) would be reused here. Other token counts compile fresh graphs.
+    hidden_states, router_logits = hidden_states[:-3], router_logits[:-3]
+    outs = []
+    for packed in ("0", "1"):
+        monkeypatch.setenv("PT_HPU_MOE_INT4_FP8_PACKED_SCALES", packed)
+        oot_op, experts, _, _, _ = _int4_fp8_moe_layer(monkeypatch, fresh=packed == "1")
+        experts.quant_method.process_weights_after_loading(experts)
+        hpu_ext_ops.finalize_int4_moe_fp8_weight_scale(oot_op)
+        outs.append(_run_fused_moe(oot_op, hidden_states, router_logits).cpu())
+    torch.testing.assert_close(outs[1], outs[0], atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("w, per_call, expected", [(2.0**-9, True, 2.0**-9), (2.0**-9, False, None), (0.0, True, None)])

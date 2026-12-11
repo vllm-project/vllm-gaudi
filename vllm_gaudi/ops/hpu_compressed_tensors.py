@@ -1,6 +1,7 @@
 from typing import Callable, Optional, Union, Any, TYPE_CHECKING
 import habana_frameworks.torch as htorch
 import torch
+import weakref
 
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
@@ -55,7 +56,7 @@ from vllm_gaudi.extension.ops import (VllmMixtureOfExpertsOpFP8, VllmMixtureOfEx
                                       VllmMixtureOfExpertsOpWNA16, int4_moe_check_fp8_weight_scale,
                                       int4_moe_fp8_weight_scale_for, int4_moe_fp8_weight_scale_mode,
                                       int4_moe_supports_fp8_weight_scale, int4_moe_supports_non_gated,
-                                      rebias_uint4b8_to_int4_)
+                                      rebias_uint4b8_to_int4_, int4_moe_packed_scales_enabled)
 from vllm_gaudi.extension.runtime import get_config
 from vllm_gaudi.ops.hpu_fused_moe import (
     _normalize_moe_activation,
@@ -1172,6 +1173,12 @@ class HPUCompressedTensorsWNA16MoEMethod(CompressedTensorsWNA16MarlinMoEMethod):
             rebias_uint4b8_to_int4_(layer.w2_weight_packed)
             self._setup_int4_fp8_weight_scale(layer)
             layer.moe_op.codes_signed = True
+            if int4_moe_packed_scales_enabled() and (layer.moe_op.fp8_weight_scale > 0
+                                                     or layer.moe_op._int4_fp8_pending is not None):
+                # Packed once w is final: here in layer mode, in finalize_int4_moe_fp8_weight_scale
+                # in model mode. A weak reference: the op is a submodule of the layer.
+                layer.moe_op._pack_layer = weakref.ref(layer)
+                layer.moe_op.pack_scales_into_codes()
             layer.moe_op._cache_weight_lists()
         else:
             layer.moe_op.native_int4 = False
