@@ -98,7 +98,7 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         forward_context = get_forward_context()
         attn_metadata = forward_context.attn_metadata
         if attn_metadata is None:
-            return (False, None, None, None, None, None, None, 0, 0, 0, 0, None, None)
+            return (False, None, None, None, None, None, None, 0, 0, 0, 0, 0, None, None)
 
         is_prompt = bool(getattr(attn_metadata, "is_prompt", False))
         state_indices = self._resolve_state_indices(attn_metadata)
@@ -112,10 +112,21 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         padding_mask_flat = getattr(attn_metadata, "padding_mask_flat", None)
 
         if not is_prompt:
-            num_decodes = (state_indices.numel() if state_indices is not None else
-                           (query_start_loc.numel() - 1 if query_start_loc is not None else num_tokens))
+            # Decode row count for this path: the padded row count, i.e.
+            # the bucketed batch length. HPU decode bucketing puts one row
+            # per padded batch slot and the row-aligned kernels below cover
+            # every padded row, so this is the only count this traced
+            # region needs. Keep it free of tensor reads (see the NOTE in
+            # the decode branch): deriving the real request count here
+            # crashes the Habana dynamo lowering. The exact real count
+            # stays available on the attention metadata
+            # (num_real_input_reqs) for host-side consumers.
+            num_padded_rows = (state_indices.numel() if state_indices is not None else
+                               (query_start_loc.numel() - 1 if query_start_loc is not None else num_tokens))
+            num_decodes = num_padded_rows
         else:
             num_decodes = 0
+            num_padded_rows = 0
 
         mamba_block_size = (self.cache_config.mamba_block_size if is_prompt else 0)
 
@@ -138,7 +149,8 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 initial_state = torch.where(keep.view(-1, 1, 1, 1), initial_state, torch.zeros_like(initial_state))
 
         return (is_prompt, conv_state, ssm_state, state_indices, query_start_loc, has_initial_state, padding_mask_flat,
-                num_decodes, mamba_block_size, prefill_num_seqs, prefill_seq_len, initial_state, store_indices)
+                num_decodes, num_padded_rows, mamba_block_size, prefill_num_seqs, prefill_seq_len, initial_state,
+                store_indices)
 
     def forward(
         self,
@@ -160,7 +172,7 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
 
         # === Metadata extraction (natural graph break) ===============
         (is_prompt, conv_state, ssm_state, state_indices, query_start_loc, has_initial_state, padding_mask_flat,
-         num_decodes, mamba_block_size, prefill_num_seqs, prefill_seq_len, initial_state,
+         num_decodes, num_padded_rows, mamba_block_size, prefill_num_seqs, prefill_seq_len, initial_state,
          store_indices) = self._extract_metadata(num_tokens)
 
         # === Part 1: Input Projection ================================
@@ -270,6 +282,22 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
 
         else:
             # === Part 2b: Decode =====================================
+            # NOTE: the conv/GDN decode kernels below are row-aligned: they
+            # expect one cache index per PADDED batch row and route pad rows
+            # to the reserved terminal cache row themselves (remainder
+            # routing in ops/causal_conv1d_pytorch.py and
+            # ops/hpu_gdn_pytorch.py); only pad-row outputs are discarded.
+            # Two invariants of this compiled region, kept exactly as its
+            # CI-proven pre-branch shape: (1) the kernel index/seqlen
+            # arguments stay bound through these saturated slices -- sized
+            # by num_padded_rows they never trim anything, and this is the
+            # fusion layout the graph has run with since the
+            # prefix-caching port (5770801c); (2) the padded row count is
+            # derived inline with no tensor reads -- deriving the real
+            # request count (any int() over a tensor) inside this traced
+            # region crashes the Habana dynamo lowering
+            # (_fx_to_jit_lowering._get_stack_trace raises on a fused node;
+            # pre-merge run 47831225530 lost both GSM8K members to it).
             g, beta = hpu_fused_gdn_gating(self.A_log, a, b, self.dt_bias)
 
             conv_weights = self.conv1d.weight.view(self.conv1d.weight.size(0), self.conv1d.weight.size(2))
@@ -279,14 +307,16 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 weight=conv_weights,
                 bias=self.conv1d.bias,
                 activation=self.activation,
-                conv_state_indices=(state_indices[:num_decodes] if state_indices is not None else state_indices),
+                conv_state_indices=(state_indices[:num_padded_rows] if state_indices is not None else state_indices),
                 block_idx_last_scheduled_token=None,
                 initial_state_idx=None,
                 query_start_loc=query_start_loc,
                 validate_data=False,
                 # Read from the load slot, write to the store slot: they differ on
                 # the step whose token opens a new mamba block.
-                store_cache_indices=(store_indices[:num_decodes] if store_indices is not None else None),
+                # Row-aligned kernels: one cache index per padded batch row
+                # (saturated slice -- see the NOTE above).
+                store_cache_indices=(store_indices[:num_padded_rows] if store_indices is not None else None),
             )
 
             query, key, value = self.rearrange_mixed_qkv(mixed_qkv_conv)
@@ -297,7 +327,7 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                     initial_state=ssm_state,
                     inplace_final_state=True,
                     cu_seqlens=(
-                        query_start_loc[:num_decodes + 1]
+                        query_start_loc[:num_padded_rows + 1]
                         if query_start_loc is not None else None),
                     ssm_state_indices=state_indices,
                     use_qk_l2norm_in_kernel=True,
