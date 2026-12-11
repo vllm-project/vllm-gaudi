@@ -461,6 +461,14 @@ class HpuPlatform(Platform):
             if getattr(model_config, "architecture", None) == "Ernie4_5_VLMoeForConditionalGeneration":
                 unsupported.append("Ernie 4.5 VL MoE with pipeline parallelism")
         if spec is not None:
+            # Hybrid-GDN models (one live GDN state slot per request, no
+            # accepted-prefix commit) diverge or crash under any spec method
+            # (see issue #2022); fail at startup unless explicitly allowed.
+            if (HpuPlatform._num_gdn_layers(vllm_config) > 0
+                    and os.environ.get("VLLM_ALLOW_GDN_SPEC", "0").strip().lower() not in ("1", "true")):
+                unsupported.append("speculative decoding on hybrid-GDN models "
+                                   "(set VLLM_ALLOW_GDN_SPEC=1 to continue without "
+                                   "a correctness guarantee)")
             from vllm.v1.worker.gpu.spec_decode.xpress.config import XPressSpeculatorConfig
 
             if spec.custom_method is not None:
@@ -758,6 +766,27 @@ class HpuPlatform(Platform):
             os.environ['FUSER_ENABLE_MULTI_THREADED_INVOCATIONS'] = '1'
 
     @classmethod
+    def _num_gdn_layers(cls, vllm_config: VllmConfig) -> int:
+        """Number of true GDN/linear-attention layers, granitemoehybrid excluded.
+
+        granitemoehybrid relabels plain mamba layers as "linear_attention"
+        (transformers>=5 remap_legacy_layer_types), so a plain mamba hybrid
+        must not count as GDN. Returns 0 defensively: unknown or incomplete
+        configs are simply not GDN.
+        """
+        model_config = getattr(vllm_config, 'model_config', None)
+        if model_config is None:
+            return 0
+        if getattr(model_config.hf_config, 'model_type', None) == 'granitemoehybrid':
+            return 0
+        try:
+            return sum(
+                model_config.get_num_layers_by_block_type(vllm_config.parallel_config, bt)
+                for bt in ('gdn_attention', 'linear_attention'))
+        except Exception:
+            return 0
+
+    @classmethod
     def _compact_gdn_active(cls, vllm_config: VllmConfig) -> bool:
         """Whether compact-GDN will be active for this model.
 
@@ -774,20 +803,7 @@ class HpuPlatform(Platform):
         explicit = os.environ.get('VLLM_COMPACT_GDN')
         if explicit is not None:
             return explicit.strip().lower() in ('1', 'true')
-        model_config = getattr(vllm_config, 'model_config', None)
-        if model_config is None:
-            return False
-        # granitemoehybrid relabels plain mamba layers as "linear_attention"; the
-        # model runner excludes it explicitly or num_gdn is misdetected as > 0.
-        if getattr(model_config.hf_config, 'model_type', None) == 'granitemoehybrid':
-            return False
-        try:
-            num_gdn = sum(
-                model_config.get_num_layers_by_block_type(vllm_config.parallel_config, bt)
-                for bt in ('gdn_attention', 'linear_attention'))
-        except Exception:
-            return False
-        if num_gdn <= 0:
+        if cls._num_gdn_layers(vllm_config) <= 0:
             return False
         # Compact-GDN is auto-disabled for PD-disaggregated serving only;
         # prefix caching is compatible (the state rows mirror the shared

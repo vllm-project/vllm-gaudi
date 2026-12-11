@@ -31,6 +31,7 @@ import vllm_gaudi.envs as gaudi_envs
 import vllm_gaudi.extension.environment as environment
 from vllm_gaudi.kimi_k3_gate import is_kimi_k3_model_config
 from vllm_gaudi.patches import ensure_kimi_k3_patches, report_kimi_patches, report_kimi_patches_on_load_failure
+from vllm_gaudi.platform import HpuPlatform
 from vllm_gaudi.extension.bucketing.common import HPUBucketingManager
 from vllm_gaudi.ops.hpu_kda_pytorch import attn_res_layer_variants, tag_kda_cache_groups
 from vllm_gaudi.extension.defragmentation import OnlineDefragmenter
@@ -1691,47 +1692,38 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             self.model_config.get_num_layers_by_block_type(self.parallel_config, block_type)
             for block_type in mamba_like)
 
-        # Models whose mamba layers get relabeled "linear_attention" by
-        # transformers>=5's remap_legacy_layer_types (config.get_text_config()
-        # normalizes legacy "mamba"/"attention" hybrid layer_types to
-        # "linear_attention"/"full_attention"), but which are plain mamba
-        # hybrids, not true GDN/linear-attention models. Left unguarded,
-        # get_num_layers_by_block_type(..., "linear_attention") matches these
-        # relabeled mamba layers, so num_gdn is misdetected as >0 below. That
-        # skips the block_size=528 alignment for Granite 4.0-H (see
-        # initialize_kv_cache) and re-triggers "not warmed-up" recompilations /
-        # non-deterministic tool-calling output.
-        self.num_gdn = 0
-        if (self.num_mamba_like_layers > 0 and self.model_config.hf_config.model_type != "granitemoehybrid"):
+        # True GDN/linear-attention layer count, shared with the platform-side
+        # hybrid-GDN speculative guard. The granitemoehybrid relabeled-mamba
+        # exclusion (without it, the count misreads plain mamba hybrids as GDN,
+        # skipping the block_size=528 alignment for Granite 4.0-H, see
+        # initialize_kv_cache) and its rationale live in
+        # HpuPlatform._num_gdn_layers.
+        self.num_gdn = HpuPlatform._num_gdn_layers(vllm_config)
+        if self.num_gdn > 0:
             # Auto-enable hybrid cache for GDN/mamba-like models.
-            gdn_types = ["gdn_attention", "linear_attention"]
-            self.num_gdn = sum(
-                vllm_config.model_config.get_num_layers_by_block_type(vllm_config.parallel_config, bt)
-                for bt in gdn_types)
-            if self.num_gdn > 0:
-                # Default: hybrid=1, compact=1, naive_mamba_sharing=0
-                # Only set if user hasn't explicitly provided a value.
-                if not os.environ.get("VLLM_USE_HYBRID_CACHE"):
-                    os.environ["VLLM_USE_HYBRID_CACHE"] = "1"
-                if not os.environ.get("VLLM_USE_NAIVE_MAMBA_CACHE_SHARING"):
-                    os.environ["VLLM_USE_NAIVE_MAMBA_CACHE_SHARING"] = "0"
-                if not os.environ.get("VLLM_COMPACT_GDN"):
-                    # Auto-disable compact GDN for PD disaggregated serving.
-                    # Prefix caching is supported: the compact state rows
-                    # mirror the shared block table (see
-                    # prepare_mamba_state_idxs and the compact allocation
-                    # below in initialize_kv_cache).
-                    incompatible = self.vllm_config.kv_transfer_config is not None
-                    os.environ["VLLM_COMPACT_GDN"] = "0" if incompatible else "1"
-                    if incompatible:
-                        logger.warning_once("Compact GDN auto-disabled: incompatible with "
-                                            "PD disaggregated serving")
-                logger.info(
-                    "GDN layers detected (%d): "
-                    "VLLM_USE_HYBRID_CACHE=%s, "
-                    "VLLM_USE_NAIVE_MAMBA_CACHE_SHARING=%s, "
-                    "VLLM_COMPACT_GDN=%s", self.num_gdn, os.environ["VLLM_USE_HYBRID_CACHE"],
-                    os.environ["VLLM_USE_NAIVE_MAMBA_CACHE_SHARING"], os.environ["VLLM_COMPACT_GDN"])
+            # Default: hybrid=1, compact=1, naive_mamba_sharing=0
+            # Only set if user hasn't explicitly provided a value.
+            if not os.environ.get("VLLM_USE_HYBRID_CACHE"):
+                os.environ["VLLM_USE_HYBRID_CACHE"] = "1"
+            if not os.environ.get("VLLM_USE_NAIVE_MAMBA_CACHE_SHARING"):
+                os.environ["VLLM_USE_NAIVE_MAMBA_CACHE_SHARING"] = "0"
+            if not os.environ.get("VLLM_COMPACT_GDN"):
+                # Auto-disable compact GDN for PD disaggregated serving.
+                # Prefix caching is supported: the compact state rows
+                # mirror the shared block table (see
+                # prepare_mamba_state_idxs and the compact allocation
+                # below in initialize_kv_cache).
+                incompatible = self.vllm_config.kv_transfer_config is not None
+                os.environ["VLLM_COMPACT_GDN"] = "0" if incompatible else "1"
+                if incompatible:
+                    logger.warning_once("Compact GDN auto-disabled: incompatible with "
+                                        "PD disaggregated serving")
+            logger.info(
+                "GDN layers detected (%d): "
+                "VLLM_USE_HYBRID_CACHE=%s, "
+                "VLLM_USE_NAIVE_MAMBA_CACHE_SHARING=%s, "
+                "VLLM_COMPACT_GDN=%s", self.num_gdn, os.environ["VLLM_USE_HYBRID_CACHE"],
+                os.environ["VLLM_USE_NAIVE_MAMBA_CACHE_SHARING"], os.environ["VLLM_COMPACT_GDN"])
 
         hf_text_config = self.model_config.hf_text_config
         self.mamba_chunk_size_is_explicit = (self.num_mamba_like_layers > 0
