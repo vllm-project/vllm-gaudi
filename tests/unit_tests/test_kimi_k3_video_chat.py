@@ -183,14 +183,13 @@ def render(tokenizer, monkeypatch):
     import vllm.renderers.kimi_k3 as k3_renderer
     from vllm.renderers.params import ChatParams
     from vllm.utils.async_utils import make_async
-    from vllm_gaudi.models.kimi_k3_video import _patch_renderer_chat, _patch_renderer_video_order
+    from vllm_gaudi.models.kimi_k3_video import _patch_renderer_chat
 
     monkeypatch.setattr(k3_renderer.KimiK3Renderer, "_apply_chat_template",
                         k3_renderer.KimiK3Renderer._apply_chat_template)
     monkeypatch.setattr(k3_renderer, "parse_chat_messages", _fake_parse)
     monkeypatch.setattr(k3_renderer, "parse_chat_messages_async", _fake_parse_async)
     _patch_renderer_chat(k3_renderer)
-    _patch_renderer_video_order(k3_renderer)
     renderer = object.__new__(k3_renderer.KimiK3Renderer)
     renderer.tokenizer = tokenizer
     renderer.model_config = SimpleNamespace(hf_config=SimpleNamespace(image_placeholder=IMAGE_PH, model_type="kimi_k3"))

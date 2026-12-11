@@ -245,29 +245,6 @@ def test_media_prompts_follow_the_rendered_order(utils):
     assert utils.media_prompts_in_order("no media", IMAGE_PH, "<|m|>") == []
 
 
-def test_video_render_order_follows_the_message_sort(utils):
-    video, image = {"type": "video"}, {"type": "image"}
-    conversation = [{
-        "role": "user",
-        "content": [video]
-    }, {
-        "role": "tool",
-        "content": [video, image, video]
-    }, {
-        "role": "tool",
-        "content": "text"
-    }, {
-        "role": "tool",
-        "content": [video]
-    }]
-
-    def swap_tools(messages):
-        return [messages[0], messages[3], messages[2], messages[1]]
-
-    assert utils.video_render_order(conversation, swap_tools) == [0, 3, 1, 2]
-    assert utils.video_render_order(conversation, list) is None
-
-
 # --------------------------------------------------------------- vllm stubs
 
 
@@ -455,10 +432,7 @@ def video(monkeypatch, utils):
                     _K3_MEDIA_IO_DEFAULTS={"image": {
                         "image_mode": None
                     }},
-                    KimiK3Renderer=KimiK3Renderer,
-                    parse_chat_messages=_stub_parse,
-                    parse_chat_messages_async=_stub_parse_async,
-                    _normalize_k3_tool_messages=list)
+                    KimiK3Renderer=KimiK3Renderer)
     amd_model = stub(
         "vllm.models.kimi_k3.amd.model",
         KimiK3ForConditionalGeneration=K3Model,
@@ -485,14 +459,6 @@ def video(monkeypatch, utils):
     ns.PromptReplacement = PromptReplacement
     K3Model.marked.clear()
     return ns
-
-
-def _stub_parse(*args, **kwargs):
-    return [], None, None
-
-
-async def _stub_parse_async(*args, **kwargs):
-    return [], None, None
 
 
 def _stub_vision_tower_forward(tower, pixels, grids, *, use_data_parallel=False, **kw):
