@@ -20,7 +20,7 @@ Set the following environment variables to avoid OOM/functional issues.  Additio
 
 ## Warm-up Buckets Preparation
 
-With `VLLM_BUCKETING_STRATEGY=exp`, long-context buckets are prepared automatically. The `lin` and `pad` strategies usually require manual bucket tuning for long-context workloads. The following table presents 32K context-length examples for manual warm-up tuning:
+With `VLLM_BUCKETING_STRATEGY=exp`, long-context buckets are prepared automatically. The `lin` strategy usually requires manual bucket tuning for long-context workloads. The `pad` strategy also derives its ranges automatically; see [Bucketing Strategy for Very Long Contexts](#bucketing-strategy-for-very-long-contexts). The following table presents 32K context-length examples for manual warm-up tuning:
 
 | Flag | Suggested value | Notes |
 |------|-----------------|-------|
@@ -33,6 +33,31 @@ With `VLLM_BUCKETING_STRATEGY=exp`, long-context buckets are prepared automatica
 | `VLLM_DECODE_BLOCK_BUCKET_MAX` | `33792` | Calculate the value of `max_num_seqs * max_decode_seq // self.block_size`, where `max_decode_seq` represents the sum of input and output sequences. For example: `128 *((32 + 1)* 1024) / 128` and `32 *((32 + 1)* 1024) / 128`. |
 
 Legacy `VLLM_PROMPT_SEQ_BUCKET_*` aliases are still accepted for prompt query tuning, but `VLLM_PROMPT_QUERY_BUCKET_*` is the preferred naming.
+
+## Bucketing Strategy for Very Long Contexts
+
+For very long prompts processed with chunked prefill, consider `VLLM_BUCKETING_STRATEGY=pad` instead of the default `exp`. Each prefill chunk attends to the context processed so far, and that context length is rounded up to a bucket. `exp` spaces context buckets exponentially, so near the maximum context they are far apart: in the configuration below, the two largest context buckets were 995 and 1984 blocks, so every chunk with more than 995 blocks of context ran at 1984 blocks. `pad` spaces context buckets at most `max_num_batched_tokens / block_size` blocks apart (64 blocks here), so the padded work stays close to the real context.
+
+Measured on Intel® Gaudi® 3 with `Qwen/Qwen3.8-27B-FP8`, TP=4, `--max-model-len 262144`, `--max-num-batched-tokens 8192`, `--block-size 128`, `--max-num-seqs 1`, prefix caching off, and full warm-up at startup. A prompt of about 248K tokens was sent five times to each server:
+
+- Request latency (the prompt plus up to 64 output tokens) was about 12% lower with `pad`. Every response was correct for both strategies.
+- Warm-up took about 4.3x longer with `pad`, which generated 751 prompt buckets against 156 for `exp`.
+
+Settings used:
+
+```bash
+export VLLM_BUCKETING_STRATEGY=pad
+export VLLM_HPU_FSDPA_SLICE_ENABLED=0
+```
+
+No `VLLM_PROMPT_*` or `VLLM_DECODE_*` bucket settings were needed. With `pad`, the bucket ranges are derived from `max_model_len`, `max_num_batched_tokens`, `block_size`, and `max_num_seqs`.
+
+`pad` turns on FusedSDPA slicing by default, which reduces the device memory used by prompt attention. These measurements were taken with slicing turned off, which removes that saving.
+
+Trade-offs:
+
+- The number of `pad` context buckets grows linearly with `max_model_len`, while `exp` grows logarithmically, so the warm-up gap widens at larger maximum contexts.
+- With `VLLM_SKIP_WARMUP=true`, each bucket that was not warmed up is compiled the first time a request uses it, which slows that request.
 
 ## Batch Size Settings
 
