@@ -1,6 +1,6 @@
 # Calibration Troubleshooting
 
-When a phase fails, `vllm-gaudi-calibrate` exits with code `1` and names the phase and, for the MEASURE and QUANTIZE phases, its log file. The phase logs are in `<output_dir>/<model_name>/<device>/logs/` (`measure.log`, `quantize.log`). They are kept when a run fails and removed after a successful run unless you pass `--keep-logs`. The phase output is also printed to the console. Add `-v` before the command (`vllm-gaudi-calibrate -v run ...`) for debug logging of the tool itself.
+When a phase fails, `vllm-gaudi-calibrate` reports the failed phase and exits with code `1`. For MEASURE and QUANTIZE failures, it also reports the log file. The phase logs are in `<output_dir>/<model_name>/<device>/logs/` (`measure.log`, `quantize.log`). They are kept when a run fails and removed after a successful run unless you pass `--keep-logs`. The phase output is also printed to the console. Add `-v` before the command (`vllm-gaudi-calibrate -v run ...`) for debug logging of the tool itself.
 
 ## Measurement Files Are Missing
 
@@ -106,7 +106,7 @@ If every rank logs its `world_size` with `backend=hccl` and the measure phase th
 | `--expand-to-ep needs a MoE model; <model> has no routed experts` | `--expand-to-ep` applies only to MoE models. Use `--unify-to-tp` for dense models. |
 | `--unify-to-tp N must be smaller than --tp M and divide it` | Choose a target that divides the measured tensor parallel size. |
 | `Measurements of several world sizes [...] found` | The `unify` subcommand found module lists of several calibration runs in one directory. Run `unify` on a directory that holds one calibration run. |
-| `Cannot unify world size <M> to <N>: the target must be smaller than the measured world size and divide it` | The `unify` subcommand reads the measured world size from the files. Pass an `-r` that divides it. |
+| `Cannot unify world size <M> to <N>: the target must be smaller than the measured world size and divide it` | The `unify` subcommand reads the measured world size from the files. Pass an `-r` value that divides it. |
 | `No *_mod_list.json file found; is this an INC measurement directory?` | `unify` reads only the files directly in `-m` whose names use the observer given by `--observer` (default `maxabs`). Pass the `<output_dir>/<model_name>/<device>` directory and the observer of the calibration. Files written by `expand` have no module list and cannot be unified. |
 | `<prefix>: missing <kind> files for ranks [...] of world size <N>` | The files of some ranks are not in the directory, for example after an incomplete copy. Copy the files of every rank, or calibrate again. |
 | `<buffer> does not read back the config just written` | The `--quant-config-buffer` file changed between the write and the read-back, for example because another run uses the same path. Give each run its own buffer file on a file system that every node reads consistently. |

@@ -1,6 +1,6 @@
 # Migrating from calibrate_model.sh
 
-`vllm-gaudi-calibrate` replaces `calibration/calibrate_model.sh`, `calibration/vlm-calibration/calibrate_model.sh`, and the `step-*.py` scripts. These scripts are deprecated and will be removed in a future release, after the transition to `vllm-gaudi-calibrate`. Until then they keep working as before: their options, output, and exit codes are unchanged, and the two `calibrate_model.sh` scripts print a deprecation warning to standard error. The plan is tracked in [vllm-gaudi#1840](https://github.com/vllm-project/vllm-gaudi/pull/1840).
+`vllm-gaudi-calibrate` replaces `calibration/calibrate_model.sh`, `calibration/vlm-calibration/calibrate_model.sh`, and the `step-*.py` scripts. These scripts are deprecated and will be removed in a future release, after the transition to `vllm-gaudi-calibrate`. Until then, their options, standard output, and exit codes remain unchanged. The two `calibrate_model.sh` scripts also print a deprecation warning to standard error. The plan is tracked in [vllm-gaudi#1840](https://github.com/vllm-project/vllm-gaudi/pull/1840).
 
 The output layout and the config file names are unchanged, so existing `QUANT_CONFIG` paths and serve commands keep working. See [Output Layout](calibration.md#output-layout).
 
@@ -66,7 +66,7 @@ The old scripts read a `.pkl` dataset (`-d`) or downloaded a Hugging Face datase
 
 | Area | Old behavior | New behavior |
 |------|--------------|--------------|
-| Preset selection | Match on the lower-cased model directory name: the Mixtral and DeepSeek INC configs applied when the name started with `mixtral` or `deepseek`, and the DeepSeek step flags when it contained `deepseek`. | Match on the `model_type` of the model config. The model name is used only when `model_type` is empty. `DeepSeek-R1-Distill-Llama` models now get the default preset, and Mixtral is detected regardless of the directory name. See [Presets](reference.md#presets). |
+| Preset selection | Matched on the lowercased model directory name: the Mixtral and DeepSeek INC configs applied when the name started with `mixtral` or `deepseek`, respectively, and the DeepSeek step flags applied when it contained `deepseek`. | Match on the `model_type` of the model config. The model name is used only when `model_type` is empty. `DeepSeek-R1-Distill-Llama` models now get the default preset, and Mixtral is detected regardless of the directory name. See [Presets](reference.md#presets). |
 | Vision-language blocklist | `lm_head` only. | `lm_head` and the vision tower and projector modules. Pass `--quantize-vision-tower` to quantize the vision modules. |
 | Image size | Images kept their original size. | lm-eval resizes images to a longest side of 1280 pixels, which bounds the vision encoder memory. Pass `--image-max-side 0` to keep the original size. |
 | `--limit` | Ignored on the Hugging Face dataset path, which forced 1 sample with batch size 1 and 32 output tokens. | Always honored, 512 samples per task by default. |
@@ -77,7 +77,7 @@ The old scripts read a `.pkl` dataset (`-d`) or downloaded a Hugging Face datase
 | Multi-node `QUANT_CONFIG` | You exported `QUANT_CONFIG` to a shared buffer file on every node before `ray start`. | The tool sets `QUANT_CONFIG` for each phase and the plugin forwards it to the Ray workers. `--quant-config-buffer` keeps the old buffer approach available. See [Shared Config Buffer](advanced.md#shared-config-buffer). |
 | Result check | None. | The tool checks that every rank wrote its measurement files, runs a smoke evaluation of the quantized model, and writes `calibration_manifest.json`. |
 | Rerun into the same output directory | INC kept the scale files of the earlier run and computed scales only for modules missing from them. | The tool removes the earlier measurement and scale files before MEASURE, and the scale files before QUANTIZE. |
-| Expert parallel serving | The scripts printed no serve command. | The printed serve command adds `--enable-expert-parallel` when the run used expert parallelism, for example with the `deepseek` preset, and the served world size is greater than 1, and always with `--expand-to-ep`. |
+| Expert parallel serving | The scripts printed no serve command. | With `--expand-to-ep`, the printed serve command always adds `--enable-expert-parallel` when the run used expert parallelism (for example, with the `deepseek` preset) and the world size for serving is greater than 1. |
 
 ## Dependencies
 
