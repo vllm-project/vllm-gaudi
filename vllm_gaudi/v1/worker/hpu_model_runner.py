@@ -188,8 +188,8 @@ class HPUEncoderOnlyAttentionSpec(AttentionSpec):
 
 
 def _is_encoder_only_group(group: KVCacheGroup) -> bool:
-    specs = group.distinct_specs
-    return bool(specs) and isinstance(specs[0], HPUEncoderOnlyAttentionSpec)
+    spec = next(iter(group.kv_cache_specs.values()), None)
+    return isinstance(spec, HPUEncoderOnlyAttentionSpec)
 
 
 def _is_full_attn_group(group: KVCacheGroup) -> bool:
@@ -3898,7 +3898,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             return 0
 
         for gid, group in enumerate(self.kv_cache_config.kv_cache_groups):
-            if isinstance(group.distinct_specs[0], AttentionSpec):
+            if isinstance(next(iter(group.kv_cache_specs.values())), AttentionSpec):
                 return gid
 
     def _extract_prefill_batch_contents(self, num_prefills, num_decodes, num_scheduled_tokens, warmup=False):
@@ -8492,8 +8492,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # Pre-count GDN groups for compact allocation (shared by both
         # hybrid and naive_mamba_cache_sharing paths).
         if self.num_mamba_like_layers > 0 and self._compact_gdn_enabled:
-            self._num_gdn_groups = sum(1 for g in kv_cache_config.kv_cache_groups
-                                       if is_mamba_group(g) and g.distinct_specs[0].mamba_type in _GDN_MAMBA_TYPES)
+            self._num_gdn_groups = sum(
+                1 for g in kv_cache_config.kv_cache_groups
+                if is_mamba_group(g) and next(iter(g.kv_cache_specs.values())).mamba_type in _GDN_MAMBA_TYPES)
         # Profiling may request more sequences than max_num_seqs
         # (e.g. VLLM_PROFILE_DECODE=16,64 with max_num_seqs=1).
         # Ensure GDN compact tensors and free-list are large enough.
