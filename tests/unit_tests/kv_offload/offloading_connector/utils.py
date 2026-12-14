@@ -53,7 +53,6 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
-from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.structured_output import StructuredOutputManager
 
 
@@ -135,7 +134,7 @@ class MockOffloadingSpec(OffloadingSpec):
         self.manager = MagicMock(spec=OffloadingManager)
         self.manager.prepare_load = lambda keys, req_context: MockLoadStoreSpec(keys)
         self.manager.lookup.return_value = LookupResult.MISS
-        self.manager.get_load_source.return_value = CacheHitSource.EXTERNAL_UNSPECIFIED
+        self.manager.commit_hits.return_value = {}
         self.manager.on_new_request.return_value = RequestOffloadingContext()
 
         # The connector worker now hands the offloading worker resolved DevicePointers

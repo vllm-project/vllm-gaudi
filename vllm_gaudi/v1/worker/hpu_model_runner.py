@@ -8859,7 +8859,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         if has_kv_transfer_group():
             # Registers the caches with the KV transfer group.
-            self.kv_connector = get_kv_connector(self.vllm_config, self.get_kv_caches_4D(kv_caches))
+            # The stream copies the opt-in KV checksums to host; without async scheduling any HPU stream does.
+            output_copy_stream = self.async_output_copy_stream or torch.hpu.Stream()
+            self.kv_connector = get_kv_connector(self.vllm_config, self.kv_cache_config,
+                                                 self.get_kv_caches_4D(kv_caches), output_copy_stream)
 
         # TODO: check if this one is needed; for now seems that not
         # if has_mamba:
@@ -9865,27 +9868,3 @@ def _apply_inc_patch():
                             f"Fixed supported_dynamic_ops: {fixed_dynamic_ops}")
     except (ImportError, AttributeError):
         pass
-    _register_gate_linear_with_inc()
-
-
-def _register_gate_linear_with_inc():
-    """Make INC quantize ``GateLinear`` MoE routers like ``ReplicatedLinear`` ones.
-
-    INC picks the modules it patches by class name. vllm PR #58234 moved the MoE
-    routers of models such as Granite MoE, Mixtral, Qwen3-MoE and Llama 4 from
-    ``ReplicatedLinear`` to ``GateLinear``, a subclass INC does not know, so FP8
-    runs left those routers unquantized even when the calibration measured them.
-    Calibrations without router measurements need the router in the INC
-    blocklist, as the DeepSeek configs already have.
-    """
-    try:
-        import neural_compressor.torch.algorithms.fp8_quant._core.patching_common  # noqa: F401
-        from neural_compressor.torch.algorithms.fp8_quant.model_configs import get_patched_module_table
-    except ImportError:
-        return
-
-    table = get_patched_module_table()
-    if "GateLinear" in table or "ReplicatedLinear" not in table:
-        return
-    table["GateLinear"] = table["ReplicatedLinear"]
-    logger.info("Registered GateLinear with INC as ReplicatedLinear.")
