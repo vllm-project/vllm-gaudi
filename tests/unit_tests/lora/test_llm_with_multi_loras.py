@@ -84,3 +84,30 @@ def test_multiple_lora_requests():
     single_lora_request = lora_request[0]
     outputs = llm.generate(PROMPTS, lora_request=single_lora_request)
     assert len(PROMPTS) == len(outputs)
+
+
+def test_multi_loras_single_card():
+    llm = LLM(
+        model=MODEL_PATH,
+        enable_lora=True,
+        max_loras=2,  # ensure max_loras < max_cpu_loras
+        max_lora_rank=LORA_RANK,
+        max_model_len=512,
+        gpu_memory_utilization=0.5,
+        enforce_eager=True,
+        dtype='bfloat16',
+        max_cpu_loras=4,  # ensure max_cpu_loras >= 2
+    )
+    llm_engine = llm.llm_engine
+    lora_alice = make_add_lora_request("Alice", LORA_NAME_PATH_MAP["Alice"])
+    lora_bob = make_add_lora_request("Bob", LORA_NAME_PATH_MAP["Bob"])
+
+    # Drive the worker-facing LoRA paths (the existing test only reaches
+    # set_active_loras through llm.generate) and assert on adapter ids only,
+    # so nothing depends on bf16 generation output.
+    llm_engine.add_lora(lora_alice)
+    llm_engine.add_lora(lora_bob)
+    assert set(llm_engine.list_loras()) == {lora_alice.lora_int_id, lora_bob.lora_int_id}
+    llm_engine.pin_lora(lora_alice.lora_int_id)
+    llm_engine.remove_lora(lora_bob.lora_int_id)
+    assert set(llm_engine.list_loras()) == {lora_alice.lora_int_id}

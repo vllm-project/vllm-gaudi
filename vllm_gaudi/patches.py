@@ -18,7 +18,9 @@ Currently:
   so vllm's ``except AttributeError`` guard no longer catches it; the call
   dispatches to ``at::accelerator::emptyHostCache()``, which has no HPU host-cache
   hook and segfaults at teardown.  We replace it with a no-op (sibling of the
-  ``empty_cache`` patch above).
+  ``empty_cache`` patch above).  The no-op is also installed when the HPU torch
+  build lacks the attribute: vllm PR #69572 dropped the ``except AttributeError``
+  guard, so a missing attribute fails EngineCore shutdown.
 
 * ``vllm.distributed.parallel_state.cleanup_dist_env_and_memory`` — upstream
   (since vllm PR #34328) calls ``torch.accelerator.empty_cache()``, which
@@ -485,10 +487,11 @@ def _patch_mamba_bind_kv_cache() -> None:
     * If ``vllm.model_executor.layers.mamba.abstract.MambaBase`` cannot be
       imported or has no ``bind_kv_cache`` attribute (import-path or API
       change), skip silently — nothing to patch.
-    * If the upstream method no longer calls ``.squeeze(`` (upstream reverted
-      to a direct assignment), skip — the AttributeError this patch works
-      around can no longer occur, and overwriting would only risk masking a
-      future upstream change.
+    * If the upstream method neither calls ``.squeeze(`` (PR #44456) nor
+      ``.split_states(`` (the later byte-page ``MambaSpec.split_states``
+      unpacking), skip — upstream went back to a direct assignment, the
+      AttributeError this patch works around can no longer occur, and
+      overwriting would only risk masking a future upstream change.
 
     Deferred to ``load_general_plugins`` time so the ``vllm.model_executor``
     import chain runs after the platform is ready.
@@ -507,14 +510,15 @@ def _patch_mamba_bind_kv_cache() -> None:
     if upstream is _hpu_mamba_bind_kv_cache:
         return  # Already installed (idempotent within this process).
 
-    # Only patch when the upstream body still does the squeeze-based unpacking
-    # that trips on HPU's pre-split tuple; otherwise leave upstream untouched.
+    # Only patch when the upstream body still unpacks a single byte page
+    # (squeeze, then split_states), which trips on HPU's pre-split tuple;
+    # otherwise leave upstream untouched.
     try:
         source = inspect.getsource(upstream)
     except (OSError, TypeError):
         source = ""  # Builtin/C or source unavailable — assume it needs the patch.
-    if source and ".squeeze(" not in source:
-        return  # Upstream no longer squeezes — the tuple crash cannot occur.
+    if source and ".squeeze(" not in source and ".split_states(" not in source:
+        return  # Upstream no longer unpacks a byte page — the tuple crash cannot occur.
 
     MambaBase.bind_kv_cache = _hpu_mamba_bind_kv_cache
 
@@ -2090,8 +2094,8 @@ def apply() -> None:
     torch.accelerator.empty_cache = _hpu_accelerator_empty_cache
 
     # --- torch.accelerator.empty_host_cache ---
-    if hasattr(torch.accelerator, "empty_host_cache"):
-        torch.accelerator.empty_host_cache = _hpu_accelerator_empty_host_cache
+    # Installed even when absent: upstream now calls it without an AttributeError guard.
+    torch.accelerator.empty_host_cache = _hpu_accelerator_empty_host_cache
 
     # --- torch._C._host_emptyCache ---
     if not hasattr(torch._C, "_host_emptyCache"):

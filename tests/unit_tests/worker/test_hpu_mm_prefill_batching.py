@@ -13,6 +13,7 @@ import math
 import sys
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 
 # Stub habana_frameworks so the test can run on CPU (no HPU required).
@@ -35,6 +36,7 @@ if "habana_frameworks" not in sys.modules:
         torch.hpu = MagicMock()
 
 from vllm_gaudi.v1.worker.hpu_model_runner import (
+    DP_DUMMY_PREFILL_REQ_ID,
     BatchContents,
     HPUModelRunner,
     merge_contents,
@@ -351,6 +353,40 @@ class TestAlignAndPadMropePositions:
         expected_1 = reqs["req-1"].mrope_positions[:, 64:128]
         actual_1 = result[:, 128:192]
         assert torch.equal(actual_1, expected_1)
+
+    # The DP dummy prefill: 128 new tokens, or 1 token after 127 with a KV connector.
+    @pytest.mark.parametrize("context_len, query_len", [(0, 128), (127, 1)])
+    def test_dp_dummy_row_gets_text_positions(self, context_len, query_len):
+        """A DP padding prefill row has no request: it gets text-only positions instead of a KeyError."""
+        runner = _make_mrope_runner_stub({})
+
+        result = runner._align_and_pad_mrope_positions(
+            req_ids=[DP_DUMMY_PREFILL_REQ_ID],
+            context_lens=[context_len],
+            query_lens=[query_len],
+            bucketing=(1, 128),
+            padding_gen=-1,
+        )
+        assert result.shape == (3, 128)
+        assert result.dtype == torch.int32
+        expected = torch.arange(context_len, context_len + query_len, dtype=torch.int32).expand(3, -1)
+        assert torch.equal(result[:, :query_len], expected)
+        assert (result[:, query_len:] == -1).all()
+
+    def test_dp_dummy_row_leaves_real_rows_unchanged(self):
+        """A real request's positions are byte-identical with and without a DP padding row in the batch."""
+        runner = _make_mrope_runner_stub({"req-0": _make_request_with_mrope(100)})
+
+        def positions(req_ids, context_lens, query_lens):
+            return runner._align_and_pad_mrope_positions(req_ids, context_lens, query_lens, (2, 128), -1)
+
+        alone = positions(["req-0"], [20], [80])
+        mixed = positions(["req-0", DP_DUMMY_PREFILL_REQ_ID], [20, 0], [80, 50])
+        assert alone.shape == mixed.shape == (3, 256)
+        assert alone.dtype == mixed.dtype == torch.int32
+        assert alone[:, :128].numpy().tobytes() == mixed[:, :128].numpy().tobytes()
+        assert torch.equal(mixed[:, 128:178], torch.arange(50, dtype=torch.int32).expand(3, -1))
+        assert (mixed[:, 178:] == -1).all()
 
 
 # ===========================================================================

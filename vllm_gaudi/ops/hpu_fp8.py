@@ -20,10 +20,10 @@ from vllm_gaudi.v1.worker.hpu_dp_utils import dispatch_hidden_states, dispatch_t
 
 from vllm.model_executor.kernels.linear import _POSSIBLE_FP8_BLOCK_KERNELS, _POSSIBLE_FP8_KERNELS
 from vllm.platforms import PlatformEnum
-from vllm.model_executor.kernels.linear.scaled_mm.BlockScaledMMLinearKernel import Fp8BlockScaledMMLinearKernel
-from vllm.model_executor.kernels.linear.scaled_mm.pytorch import (
-    PerTensorTorchFP8ScaledMMLinearKernel,
-    ChannelWiseTorchFP8ScaledMMLinearKernel,
+from vllm.model_executor.kernels.linear.fp8.block_base import Fp8BlockLinearKernel
+from vllm.model_executor.kernels.linear.fp8.pytorch import (
+    PerTensorTorchFp8LinearKernel,
+    ChannelWiseTorchFp8LinearKernel,
 )
 
 logger = init_logger(__name__)
@@ -123,21 +123,21 @@ def _verify_moe_combine(stock: torch.Tensor, custom: torch.Tensor) -> None:
                        _HPU_MOE_GATHER_VERIFY_MAX_ULP)
 
 
-class HPUPerTensorTorchFP8ScaledMMLinearKernel(PerTensorTorchFP8ScaledMMLinearKernel):
+class HPUPerTensorTorchFP8ScaledMMLinearKernel(PerTensorTorchFp8LinearKernel):
 
     @classmethod
     def is_supported(cls, compute_capability: int | None = None) -> tuple[bool, str | None]:
         return True, None
 
 
-class HPUChannelWiseTorchFP8ScaledMMLinearKernel(ChannelWiseTorchFP8ScaledMMLinearKernel):
+class HPUChannelWiseTorchFP8ScaledMMLinearKernel(ChannelWiseTorchFp8LinearKernel):
 
     @classmethod
     def is_supported(cls, compute_capability: int | None = None) -> tuple[bool, str | None]:
         return True, None
 
 
-class HPUFp8BlockScaledMMLinearKernel(Fp8BlockScaledMMLinearKernel):
+class HPUFp8BlockScaledMMLinearKernel(Fp8BlockLinearKernel):
     """HPU stub for block-scaled FP8 linear.
 
     The actual computation is handled by HPU-specific ops in

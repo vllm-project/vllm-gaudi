@@ -20,7 +20,8 @@ from pydantic import BaseModel, Field
 import vllm.envs as envs
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.engine.protocol import EngineClient
-from vllm.renderers.chat_utils import load_chat_template
+from vllm.renderers.chat_utils import ChatTemplateConfig, load_chat_template
+from vllm.renderers.types import MultiModalRequestPolicy
 from vllm.entrypoints.launchers.launcher import serve_http
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.entrypoints.openai.api_server import build_app, setup_server
@@ -513,11 +514,9 @@ async def _init_multi_model_state(
     frontend_settings = _resolve_frontend_settings(args, model_frontend_overrides, active_model_name)
     resolved_chat_template = load_chat_template(frontend_settings.chat_template)
 
-    # Upstream vllm#50195 hoisted both of these out of init_generate_state into
-    # the caller: default_chat_template_kwargs is now a required positional
-    # argument (the helper folds --cohere-format into it), and the tool server
-    # is read from state.tool_server instead of being built there. vllm#69468
-    # applies --cohere-format only when told the tokenizer mode is cohere.
+    # The caller resolves default_chat_template_kwargs (the helper folds
+    # --cohere-format into it, vllm#69468 only for the cohere tokenizer mode)
+    # and builds the tool server, which init_generate_state reads from state.
     default_chat_template_kwargs = resolve_default_chat_template_kwargs(
         args, tokenizer_mode=state.vllm_config.model_config.tokenizer_mode)
     state.tool_server = await init_tool_server(args) if "generate" in supported_tasks else None
@@ -528,20 +527,29 @@ async def _init_multi_model_state(
     # multi-model server matches the engine-backed api_server path. vllm#44512
     # (scale-out consolidation) then dropped the derenderer arg from
     # ServingRender.__init__; derender now lives in a separate ServingDerender.
-    render_kwargs = dict(
+    # vllm#70979 moved the chat-template defaults and the multimodal request
+    # policy onto the shared renderer. Set them on every (re)init so a model
+    # switch applies the active model's chat-template override.
+    engine_client.renderer.set_chat_template_config(
+        ChatTemplateConfig(
+            chat_template=resolved_chat_template,
+            chat_template_content_format=args.chat_template_content_format,
+            trust_request_chat_template=args.trust_request_chat_template,
+            default_chat_template_kwargs=default_chat_template_kwargs,
+            reasoning_effort_map=args.reasoning_effort_map,
+        ))
+    engine_client.renderer.set_mm_request_policy(
+        MultiModalRequestPolicy(trust_request_mm_kwargs=args.trust_request_mm_kwargs))
+
+    state.online_renderer = OnlineRenderer(
         model_config=engine_client.model_config,
         renderer=engine_client.renderer,
         request_logger=request_logger,
-        chat_template=resolved_chat_template,
-        chat_template_content_format=args.chat_template_content_format,
-        trust_request_chat_template=args.trust_request_chat_template,
         enable_auto_tools=frontend_settings.enable_auto_tool_choice,
         exclude_tools_when_tool_choice_none=args.exclude_tools_when_tool_choice_none,
         tool_parser=frontend_settings.tool_call_parser,
-        default_chat_template_kwargs=default_chat_template_kwargs,
         log_error_stack=args.log_error_stack,
     )
-    state.online_renderer = OnlineRenderer(**render_kwargs)
 
     state.openai_serving_render = ServingRender(
         state.openai_serving_models,
@@ -554,10 +562,6 @@ async def _init_multi_model_state(
         state.openai_serving_models,
         state.online_renderer,
         request_logger=request_logger,
-        chat_template=resolved_chat_template,
-        chat_template_content_format=args.chat_template_content_format,
-        default_chat_template_kwargs=default_chat_template_kwargs,
-        trust_request_chat_template=args.trust_request_chat_template,
         max_tokenize_tokens=args.max_tokenize_tokens,
     )
 
@@ -568,8 +572,7 @@ async def _init_multi_model_state(
         state_args.enable_auto_tool_choice = frontend_settings.enable_auto_tool_choice
         state_args.tool_call_parser = frontend_settings.tool_call_parser
         state_args.chat_template = frontend_settings.chat_template
-        await init_generate_state(engine_client, state, state_args, request_logger, supported_tasks,
-                                  default_chat_template_kwargs)
+        await init_generate_state(engine_client, state, state_args, request_logger, supported_tasks)
 
     if "transcription" in supported_tasks or "realtime" in supported_tasks:
         from vllm.entrypoints.speech_to_text.factories import init_speech_to_text_state
