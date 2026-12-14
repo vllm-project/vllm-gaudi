@@ -13,10 +13,11 @@ test_config:
       limit_mm_per_prompt:
         audio: 999
         video: 999
+        # Warm the served image's own size (cherry_blossom is 1770x1180), so serving reuses the warmed grid
         image:
           count: 1
-          width: 512
-          height: 512
+          width: 1770
+          height: 1180
     input_data_config:
       num_prompts: 1
       media_source: default

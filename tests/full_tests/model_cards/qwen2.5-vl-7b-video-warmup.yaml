@@ -1,0 +1,28 @@
+model_name: "Qwen/Qwen2.5-VL-7B-Instruct"
+test_config:
+  - modality: video
+    extra_engine_args:
+      # The 8-frame 864x480 video takes about 2.1k tokens. One sequence keeps one video per encoder call,
+      # the item count warmup compiles.
+      max_model_len: 4096
+      max_num_seqs: 1
+      # No fps: the JPEG frames sent below are used as they are, without resampling.
+      mm_processor_kwargs:
+          min_pixels: 784
+          max_pixels: 1003520
+      # An explicit video count turns the video warmup on; width, height and num_frames set the warmed shape.
+      limit_mm_per_prompt:
+        video:
+          count: 1
+          width: 864
+          height: 480
+          num_frames: 8
+    input_data_config:
+      num_prompts: 1
+      media_source: default
+      # Send the warmed shape: 8 frames resized to 864x480.
+      num_frames: 8
+      width: 864
+      height: 480
+    # The default video (baby_reading) shows a small child in glasses reading a book
+    expected_keywords: ["baby", "child", "toddler", "girl", "book", "read", "glasses"]

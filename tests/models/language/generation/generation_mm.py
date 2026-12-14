@@ -4,9 +4,10 @@ from vllm.assets.image import ImageAsset
 from vllm.assets.video import VideoAsset
 from vllm.multimodal.image import convert_image_mode
 from vllm.multimodal.utils import encode_image_url, encode_video_url
-from typing import Union, Any
+from typing import Any, Callable, Union, cast
 from PIL import Image
 from dataclasses import dataclass
+import numpy as np
 import yaml
 from vllm_gaudi.extension.logger import logger as init_logger
 
@@ -23,13 +24,15 @@ class PROMPT_DATA:
         "video": ["Describe this video", "Which movie would you associate this video with?"]
     }
 
-    _data = {
-        "image":
-        lambda source: convert_image_mode(
-            ImageAsset("cherry_blossom").pil_image if source == "default" else Image.open(source), "RGB"),
-        "video":
-        lambda source: VideoAsset(name="baby_reading" if source == "default" else source, num_frames=16).np_ndarrays
-    }
+    _data = cast(
+        dict[str, Callable[..., Any]], {
+            "image":
+            lambda source: convert_image_mode(
+                ImageAsset("cherry_blossom").pil_image if source == "default" else Image.open(source), "RGB"),
+            "video":
+            lambda source, num_frames=16: VideoAsset(name="baby_reading" if source == "default" else source,
+                                                     num_frames=num_frames).np_ndarrays
+        })
 
     def __post_init__(self):
         self._questions = self._questions
@@ -40,11 +43,18 @@ class PROMPT_DATA:
                     modality: str = "image",
                     media_source: str = "default",
                     num_prompts: int = 1,
-                    skip_vision_data=False):
+                    skip_vision_data=False,
+                    num_frames: int | None = None,
+                    width: int | None = None,
+                    height: int | None = None):
         if modality == "image":
             data = encode_image_url(self._data[modality](media_source))
         elif modality == "video":
-            data = encode_video_url(self._data[modality](media_source))
+            frames = self._data[modality](media_source, num_frames or 16)
+            if width is not None and height is not None:
+                # Send the shape the card warms up.
+                frames = np.stack([np.asarray(Image.fromarray(f).resize((width, height))) for f in frames])
+            data = encode_video_url(frames)
         else:
             raise ValueError(f"Unsupported modality: {modality}. Supported: [image, video]")
 
@@ -130,7 +140,10 @@ def start_test(model_card_path: str):
             inputs = data.get_prompts(model_name=model_name,
                                       modality=modality,
                                       media_source=media_source,
-                                      num_prompts=num_prompts)
+                                      num_prompts=num_prompts,
+                                      num_frames=input_data_config.get("num_frames"),
+                                      width=input_data_config.get("width"),
+                                      height=input_data_config.get("height"))
 
             logger.info("*** Questions for modality %(modality)s: %(questions)s",
                         dict(modality=modality, questions=data._questions[modality]))

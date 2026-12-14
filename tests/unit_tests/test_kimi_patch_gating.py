@@ -79,6 +79,15 @@ def test_delegation_patch_is_recorded_as_installed(patches):
     assert not patches._KIMI_PATCHES_FAILED
 
 
+def test_k3_video_patch_installs_the_video_modality(patches, monkeypatch):
+    calls = []
+    video = types.ModuleType("vllm_gaudi.models.kimi_k3_video")
+    video.install_kimi_k3_video = lambda: calls.append("install")
+    monkeypatch.setitem(sys.modules, "vllm_gaudi.models.kimi_k3_video", video)
+    patches._patch_kimi_k3_video()
+    assert calls == ["install"]
+
+
 def test_upstream_runner_classes_get_no_getattr(patches):
     base, latent = patches.test_classes
 
@@ -284,6 +293,8 @@ def config_patches(monkeypatch):
         module(name)
     module("vllm.platforms", current_platform=types.SimpleNamespace(device_type="hpu"))
     module("vllm_gaudi.attention.oot_mla", _DummyPrefillBackend=dummy_backend)
+    module("vllm_gaudi.models")
+    video = module("vllm_gaudi.models.kimi_k3_video", limit_video_loader_frames=lambda cfg: None)
     monkeypatch.setitem(sys.modules, "vllm.v1.attention.backends.mla.prefill.selector", selector)
     monkeypatch.setitem(sys.modules, "vllm.model_executor.layers.attention.mla_attention", mla_attention)
 
@@ -294,6 +305,7 @@ def config_patches(monkeypatch):
     mod._patch_kimi_k3_hybrid_config()
     mod._patch_mla_prefill_selector()
     mod.test_model_config = ModelConfig
+    mod.test_video = video
     mod.test_selector = selector
     mod.test_dummy = dummy_backend
     yield mod
@@ -318,6 +330,51 @@ def test_k3_config_disables_moe_padding(config_patches, architectures):
     cfg = config_patches.test_model_config(architectures)
 
     assert cfg.hf_config.min_moe_intermediate_per_partition == 1
+
+
+def _capture_kimi_warnings(config_patches, monkeypatch):
+    warnings = []
+    stub = types.SimpleNamespace(warning=lambda msg, *args: warnings.append(msg % args), debug=lambda *a, **k: None)
+    monkeypatch.setattr(config_patches, "_kimi_patch_logger", lambda: stub)
+    return warnings
+
+
+def test_k3_config_build_survives_a_failing_video_frame_cap(config_patches, monkeypatch):
+
+    def failing_cap(cfg):
+        raise RuntimeError("no multimodal config")
+
+    config_patches.test_video.limit_video_loader_frames = failing_cap
+    warnings = _capture_kimi_warnings(config_patches, monkeypatch)
+
+    cfg = config_patches.test_model_config(["KimiK3ForConditionalGeneration"])
+
+    assert cfg.hf_config.min_moe_intermediate_per_partition == 1
+    assert "RuntimeError" in config_patches._KIMI_PATCHES_FAILED["video_frame_cap"]
+    assert any("'video_frame_cap' was not installed" in w for w in warnings)
+
+
+def test_k3_config_build_applies_the_video_frame_cap_and_reports_nothing(config_patches, monkeypatch):
+    capped = []
+    config_patches.test_video.limit_video_loader_frames = capped.append
+    warnings = _capture_kimi_warnings(config_patches, monkeypatch)
+
+    cfg = config_patches.test_model_config(["KimiK3ForConditionalGeneration"])
+
+    assert capped == [cfg]
+    assert "video_frame_cap" not in config_patches._KIMI_PATCHES_FAILED
+    assert not warnings
+
+
+def test_non_k3_config_build_does_not_apply_the_video_frame_cap(config_patches, monkeypatch):
+    capped = []
+    config_patches.test_video.limit_video_loader_frames = capped.append
+    warnings = _capture_kimi_warnings(config_patches, monkeypatch)
+
+    config_patches.test_model_config(["Llama4ForConditionalGeneration"])
+
+    assert not capped
+    assert not warnings
 
 
 @pytest.mark.parametrize("architectures", [["Kimi_K25ForConditionalGeneration"], ["DeepseekV3ForCausalLM"]])
@@ -520,12 +577,16 @@ def arch_modules(kda_modules, monkeypatch):
         def forward(self, hidden_states):
             return hidden_states
 
+    class KimiDecoderLayer(torch.nn.Module):
+        pass
+
     class KimiK3ForConditionalGeneration(torch.nn.Module):
 
         def __init__(self, *args, **kwargs):
             super().__init__()
             self.model = KimiLinearModel()
             self.moe = KimiMoE()
+            self.layer = KimiDecoderLayer()
 
     class KimiK3MTP(KimiK3ForConditionalGeneration):
         pass
@@ -539,6 +600,7 @@ def arch_modules(kda_modules, monkeypatch):
     linear = module("vllm.models.kimi_k3.amd.linear",
                     KimiLinearModel=KimiLinearModel,
                     KimiMoE=KimiMoE,
+                    KimiDecoderLayer=KimiDecoderLayer,
                     KimiLinearForCausalLM=object,
                     KimiK3MultiHeadLatentAttentionWrapper=object)
     module("vllm.models.kimi_k3.amd.mla", KimiK3MultiHeadLatentAttentionWrapper=object)
@@ -547,6 +609,11 @@ def arch_modules(kda_modules, monkeypatch):
     registry = types.SimpleNamespace(register_model=lambda *args: None)
     module("vllm.model_executor.models")
     module("vllm.model_executor.models.registry", ModelRegistry=registry)
+    k3_config = type("KimiK3ForConditionalGenerationConfig", (), {})
+    models_config = module("vllm.model_executor.models.config",
+                           MODELS_CONFIG_MAP={"KimiK3ForConditionalGeneration": k3_config},
+                           KimiK3ForConditionalGenerationConfig=k3_config)
+    sys.modules["vllm.model_executor.models"].config = models_config
     sys.modules["vllm_gaudi.attention.oot_mla"].HPUMultiHeadLatentAttentionWrapper = object
     module("vllm.models.kimi_k3.amd.ops.attn_res", attn_res=None)
     deferred = types.ModuleType("vllm_gaudi.models.kimi_k3_kda")
@@ -605,8 +672,98 @@ def test_k3_construction_tags_shared_layers_and_runs_in_the_build_context(arch_m
 
     assert k3_cls.__init__ is wrapped
     assert seen == [True] and not building_kimi_k3()
-    assert model.model._hpu_kimi_k3 and model.moe._hpu_kimi_k3
+    assert model.model._hpu_kimi_k3 and model.moe._hpu_kimi_k3 and model.layer._hpu_kimi_k3
     assert not hasattr(arch_modules.test_linear.KimiMoE(), "_hpu_kimi_k3")
+    assert not hasattr(arch_modules.test_linear.KimiDecoderLayer(), "_hpu_kimi_k3")
+
+
+def test_k3_tagged_decoder_layer_returns_the_bank_state_and_a_standalone_one_a_plain_bank(arch_modules):
+    from vllm_gaudi.ops import hpu_kda_pytorch as kda
+    _forward_wrapper(arch_modules)
+    k3_layer = arch_modules.test_k3_model().layer
+    standalone_layer = arch_modules.test_linear.KimiDecoderLayer()
+    for layer in (k3_layer, standalone_layer):
+        layer.is_block_write_layer, layer.block_write_idx, layer.prev_valid_blocks = False, -1, 1
+        layer.self_attention_res_proj = layer.mlp_res_proj = types.SimpleNamespace(weight=torch.ones(1, 4))
+        layer.self_attention_res_norm = layer.mlp_res_norm = types.SimpleNamespace(weight=torch.ones(4),
+                                                                                   variance_epsilon=1e-6)
+        layer.input_layernorm = layer.post_attention_layernorm = None
+        layer._run_self_attn = lambda positions, h: h
+        layer.mlp = lambda h: h
+    hidden, blocks, delta = torch.randn(3, 4), torch.randn(3, 2, 4), torch.randn(3, 4)
+
+    assert isinstance(kda.forward_attn_residual_functional(k3_layer, None, hidden, blocks, delta)[1], tuple)
+    assert isinstance(
+        kda.forward_attn_residual_functional(standalone_layer, None, hidden, blocks, delta)[1], torch.Tensor)
+
+
+def _install_with_loader(arch_modules):
+    """Gives the stub KimiLinearModel a recording load_weights, then runs _patch_kimi_k3_arch."""
+    loaded = []
+
+    def load_weights(self, weights):
+        loaded.extend(weights)
+        return {name for name, _ in loaded}
+
+    arch_modules.test_linear.KimiLinearModel.load_weights = load_weights
+    arch_modules._patch_kimi_k3_arch()
+    return loaded
+
+
+_WEIGHTS = [("model.layers.0.self_attn.q_proj.weight", torch.zeros(1)),
+            ("model.layers.0.self_attn.indexer.wq_b.weight", torch.ones(1)),
+            ("model.layers.1.mlp.up_proj.weight", torch.zeros(2)),
+            ("model.layers.1.self_attn.indexer.k_norm.weight", torch.ones(2))]
+
+
+def test_k3_load_weights_skips_the_dsa_indexer_tensors_and_warns_once(arch_modules, monkeypatch):
+    warnings = _capture_kimi_warnings(arch_modules, monkeypatch)
+    loaded = _install_with_loader(arch_modules)
+
+    model = arch_modules.test_k3_model().model
+    model.load_weights(iter(_WEIGHTS))
+
+    assert [name for name, _ in loaded] == [_WEIGHTS[0][0], _WEIGHTS[2][0]]
+    assert loaded[0][1] is _WEIGHTS[0][1] and loaded[1][1] is _WEIGHTS[2][1]
+    assert len(warnings) == 1 and "DSA indexer" in warnings[0]
+
+
+def test_k3_load_weights_without_indexer_tensors_does_not_warn(arch_modules, monkeypatch):
+    warnings = _capture_kimi_warnings(arch_modules, monkeypatch)
+    loaded = _install_with_loader(arch_modules)
+
+    arch_modules.test_k3_model().model.load_weights(iter([_WEIGHTS[0], _WEIGHTS[2]]))
+
+    assert [name for name, _ in loaded] == [_WEIGHTS[0][0], _WEIGHTS[2][0]]
+    assert warnings == []
+
+
+def test_standalone_kimi_linear_load_weights_gets_the_untouched_iterable(arch_modules, monkeypatch):
+    warnings = _capture_kimi_warnings(arch_modules, monkeypatch)
+    received = []
+
+    def load_weights(self, weights):
+        received.append(weights)
+        return set()
+
+    arch_modules.test_linear.KimiLinearModel.load_weights = load_weights
+    arch_modules._patch_kimi_k3_arch()
+    weights = iter(_WEIGHTS)
+
+    arch_modules.test_linear.KimiLinearModel().load_weights(weights)
+
+    assert received == [weights] and received[0] is weights
+    assert list(weights) == _WEIGHTS
+    assert warnings == []
+
+
+def test_patching_twice_wraps_load_weights_once(arch_modules):
+    _install_with_loader(arch_modules)
+    wrapped = arch_modules.test_linear.KimiLinearModel.load_weights
+    arch_modules._patch_kimi_k3_arch()
+
+    assert arch_modules.test_linear.KimiLinearModel.load_weights is wrapped
+    assert arch_modules.test_linear.KimiLinearModel._patched_skip_indexer
 
 
 def test_kimi_moe_forward_flattens_only_for_k3_layers(arch_modules):
@@ -615,6 +772,14 @@ def test_kimi_moe_forward_flattens_only_for_k3_layers(arch_modules):
 
     assert arch_modules.test_k3_model().moe(x).dim() == 2
     assert arch_modules.test_linear.KimiMoE()(x).dim() == 3
+
+
+def test_k31_shares_the_k3_quantization_config_hook(arch_modules):
+    config = sys.modules["vllm.model_executor.models.config"]
+    arch_modules._patch_kimi_k3_arch()
+    arch_modules._patch_kimi_k3_arch()
+
+    assert config.MODELS_CONFIG_MAP["KimiK31ForConditionalGeneration"] is config.KimiK3ForConditionalGenerationConfig
 
 
 def test_linear_model_forward_wrapper_works_without_step(arch_modules):
@@ -813,9 +978,9 @@ def _wrapper_ctor_args(fused_proj, **modules):
 
 @pytest.fixture
 def ctor(oot_mla, monkeypatch):
-    """Builds an HPU MLA wrapper with the vllm config / HPUMLAAttention stubbed; records info_once calls."""
+    """Builds an HPU MLA wrapper with the vllm config / HPUMLAAttention stubbed; records debug_once calls."""
     logged = []
-    monkeypatch.setattr(oot_mla, "logger", types.SimpleNamespace(info_once=lambda *a, **k: logged.append(a)))
+    monkeypatch.setattr(oot_mla, "logger", types.SimpleNamespace(debug_once=lambda *a, **k: logged.append(a)))
     monkeypatch.setattr(
         oot_mla, "get_current_vllm_config",
         lambda: types.SimpleNamespace(compilation_config=types.SimpleNamespace(static_forward_context={})))

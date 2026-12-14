@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import inspect
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
@@ -234,3 +236,44 @@ def test_select_experts_rejects_unsupported_scoring_func():
     router_logits = torch.randn(2, 16, device="hpu")
     with pytest.raises(ValueError, match="sqrtsoftplus"):
         hpu_fused_moe.select_experts_from_routed(layer, torch.empty(2, 8, device="hpu"), router_logits)
+
+
+def test_patched_moe_runner_forward_accepts_upstream_signature():
+    # Callers such as the Kimi-K3 latent runner pass every upstream argument positionally.
+    upstream = hpu_fused_moe._orig_default_moe_runner_forward
+    assert upstream.__qualname__ == "MoERunner.forward"
+    upstream_params = list(inspect.signature(upstream).parameters.values())
+    patched_params = list(inspect.signature(hpu_fused_moe.patched_fused_moe_forward).parameters.values())
+
+    def spec(params):
+        return [(p.name, p.kind, p.default) for p in params]
+
+    assert spec(patched_params[:len(upstream_params)]) == spec(upstream_params)
+    assert all(p.default is not inspect.Parameter.empty for p in patched_params[len(upstream_params):])
+
+
+class _StopAfterDispatch(Exception):
+    pass
+
+
+@pytest.mark.parametrize("pre_transformed", [False, True])
+def test_patched_moe_runner_forward_skips_transform_for_pre_transformed_input(monkeypatch, pre_transformed: bool):
+    hidden, routed, original = torch.zeros(2, 4), torch.ones(2, 2), torch.full((2, 4), 2.0)
+    runner = mock.MagicMock()
+    runner.moe_config.dp_size = 1
+    runner.apply_routed_input_transform.return_value = (routed, original)
+    runner._maybe_pad_hidden_states.side_effect = lambda shared, h: (h, None, None)
+    dispatched: dict[str, torch.Tensor] = {}
+
+    def fake_dp1(_runner, hidden_states, router_logits, shared_experts_input, input_ids):
+        dispatched.update(hidden_states=hidden_states, shared_experts_input=shared_experts_input)
+        raise _StopAfterDispatch
+
+    monkeypatch.setattr(hpu_fused_moe, "_hpu_apply_moe_dp1", fake_dp1)
+    args = (routed, None, None, original) if pre_transformed else (hidden, None)
+    with pytest.raises(_StopAfterDispatch):
+        hpu_fused_moe.patched_fused_moe_forward(runner, *args)
+
+    assert runner.apply_routed_input_transform.call_count == (0 if pre_transformed else 1)
+    assert dispatched["hidden_states"] is routed
+    assert dispatched["shared_experts_input"] is original

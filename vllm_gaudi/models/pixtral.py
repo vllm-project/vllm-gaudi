@@ -3,6 +3,7 @@ from habana_frameworks.torch.hpex.kernels import FusedSDPA
 import torch
 import torch.nn as nn
 from vllm.config import VllmConfig
+from vllm.model_executor.models.utils import StageMissingLayer
 from vllm.model_executor.models.pixtral import (Attention, VisionEncoderArgs, VisionTransformer, TransformerBlock,
                                                 PixtralForConditionalGeneration, PixtralProcessingInfo,
                                                 PixtralMultiModalProcessor, PixtralDummyInputsBuilder)
@@ -231,5 +232,6 @@ class HPUPixtralForConditionalGeneration(PixtralForConditionalGeneration):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         multimodal_config = vllm_config.model_config.multimodal_config
-        if multimodal_config.get_limit_per_prompt("image"):
+        # Upstream leaves a StageMissingLayer on a later pipeline stage: keep it.
+        if multimodal_config.get_limit_per_prompt("image") and not isinstance(self.vision_encoder, StageMissingLayer):
             self.vision_encoder = HPUVisionTransformer(self.vision_args)

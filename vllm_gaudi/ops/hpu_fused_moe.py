@@ -31,6 +31,8 @@ import vllm_gaudi.envs as gaudi_envs
 from vllm_gaudi.extension.logger import logger as init_logger
 from vllm_gaudi.extension.ops import VllmMixtureOfExpertsOp
 from vllm_gaudi.extension.runtime import get_config
+from vllm_gaudi.kimi_k3_gate import current_config_is_kimi_k3
+from vllm_gaudi.ops.hpu_grouped_topk_router import enable_kimi_k3_grouped_topk
 from vllm_gaudi.utils import has_quant_config
 from vllm_gaudi.v1.worker.hpu_dp_utils import dispatch_hidden_states, dispatch_tensor, get_hpu_dp_metadata
 
@@ -778,6 +780,7 @@ def patched_fused_moe_forward(
     hidden_states: torch.Tensor,
     router_logits: torch.Tensor,
     input_ids: torch.Tensor | None = None,
+    shared_experts_input: torch.Tensor | None = None,
 ) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
     """Patched forward that avoids graph breaks from ForwardContext lookups
     and dynamo per-layer string guards.
@@ -796,8 +799,14 @@ def patched_fused_moe_forward(
     no longer takes a `layer` argument. The post-forward reduction sequence
     mirrors upstream MoERunner.forward so we stay in sync with the shared/
     fused output combination logic.
+
+    The signature must match upstream ``MoERunner.forward`` (the Kimi-K3 latent runner passes all four
+    arguments positionally). A caller that pre-applies the routed input transform passes the transformed
+    routed input as ``hidden_states`` and the original hidden states as ``shared_experts_input``, so the
+    transform is skipped then.
     """
-    hidden_states, shared_experts_input = self.apply_routed_input_transform(hidden_states)
+    if shared_experts_input is None:
+        hidden_states, shared_experts_input = self.apply_routed_input_transform(hidden_states)
     # Upstream _maybe_pad_hidden_states returns a 3-tuple: the (possibly padded)
     # hidden_states plus separate pre-transform and post-transform truncation
     # sizes (either may be None). Mirror MoERunner.forward, which keeps them
@@ -911,8 +920,8 @@ def install_inline_moe_forward_entry(model: torch.nn.Module) -> int:
         class_names.add(type(module).__name__)
         replaced += 1
     if replaced:
-        logger.info("Replaced the opaque moe_forward entry with the inline HPU path in %d MoE runners (%s), pid %d",
-                    replaced, ", ".join(sorted(class_names)), os.getpid())
+        logger.debug("Replaced the opaque moe_forward entry with the inline HPU path in %d MoE runners (%s), pid %d",
+                     replaced, ", ".join(sorted(class_names)), os.getpid())
     else:
         logger.warning("No MoE runner was switched to the inline HPU path (HPU_FUSED_MOE=%s), pid %d",
                        int(_MOE_COMPILE), os.getpid())
@@ -990,6 +999,7 @@ def create_fused_moe_router(
     scoring_func: str = "softmax",
     num_fused_shared_experts: int = 0,
     shared_expert_weight: float = 1.0,
+    has_shared_expert_gate: bool = False,
     # grouped topk + fused topk bias parameters
     routed_scaling_factor: float = 1.0,
     e_score_correction_bias: torch.Tensor | None = None,
@@ -1033,6 +1043,10 @@ def create_fused_moe_router(
         shared_expert_weight: Weight of the fused shared-expert slot (upstream
             vLLM d039c171+). Accepted for signature parity; unused on HPU since
             the fused-shared-expert path is not taken (default 1.0 no-op).
+        has_shared_expert_gate: Whether the last fused shared-expert columns of
+            the router logits are gate logits (upstream vLLM PR 64737). Accepted
+            for signature parity; only the ROCm AITER shared-expert router reads
+            it, and HPU does not build that router.
 
     Grouped topk and fused topk bias arguments:
         routed_scaling_factor: Scaling factor for routed weights
@@ -1097,6 +1111,8 @@ def create_fused_moe_router(
         assert custom_routing_function is None
         if num_expert_group is None or topk_group is None:
             raise ValueError("num_expert_group and topk_group must be provided when use_grouped_topk is True")
+        if current_config_is_kimi_k3():
+            enable_kimi_k3_grouped_topk()
         grouped_topk_router = GroupedTopKRouter(
             top_k=top_k,
             global_num_experts=global_num_experts,

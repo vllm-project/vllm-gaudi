@@ -15,15 +15,21 @@ nav:
     - configuration/long_context.md
     - Calibration: 
       - configuration/calibration/calibration.md
-      - configuration/calibration/calibration_one_node.md
-      - configuration/calibration/calibration_multi_node.md
+      - configuration/calibration/quickstart.md
+      - configuration/calibration/reference.md
+      - configuration/calibration/advanced.md
+      - configuration/calibration/troubleshooting.md
+      - configuration/calibration/migration.md
+      - Legacy Scripts (Deprecated):
+        - configuration/calibration/calibration_one_node.md
+        - configuration/calibration/calibration_multi_node.md
     - Quantization and Inference: 
       - configuration/quantization/quantization.md
       - configuration/quantization/inc.md
       - configuration/quantization/auto_awq.md
       - configuration/quantization/gptqmodel.md
     - configuration/performance_tuning.md
-    # - configuration/pipeline_parallelism.md
+    - configuration/pipeline_parallelism.md
     - Warm-up:
       - configuration/warm-up/warm-up.md
       - configuration/warm-up/sampler_warm-up.md
@@ -35,6 +41,7 @@ nav:
     - features/floating_point_8.md
     - features/warmup.md
     - features/row_parallel_chunking.md
+    - features/image_normalization.md
   - Design:
     - design/single_process_model_swap_arch_overview.md
   - Developer Guides:

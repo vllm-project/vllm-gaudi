@@ -18,7 +18,9 @@ Currently:
   so vllm's ``except AttributeError`` guard no longer catches it; the call
   dispatches to ``at::accelerator::emptyHostCache()``, which has no HPU host-cache
   hook and segfaults at teardown.  We replace it with a no-op (sibling of the
-  ``empty_cache`` patch above).
+  ``empty_cache`` patch above).  The no-op is also installed when the HPU torch
+  build lacks the attribute: vllm PR #69572 dropped the ``except AttributeError``
+  guard, so a missing attribute fails EngineCore shutdown.
 
 * ``vllm.distributed.parallel_state.cleanup_dist_env_and_memory`` — upstream
   (since vllm PR #34328) calls ``torch.accelerator.empty_cache()``, which
@@ -97,6 +99,22 @@ Currently:
   version that uses FusedSDPA when the ``fsdpa_impl`` attention implementation
   is configured, providing 1.4-2x performance improvement for models that use
   transformers SDPA attention (e.g., vision encoders in Gemma4 models).
+
+* ``Gemma4VisionRotaryEmbedding.forward`` — restore the FP32 matmul vision RoPE
+  from transformers <= 5.18 (huggingface/transformers#49265 changed it).
+
+* ``apply_flattened`` in ``vllm.model_executor.layers.linear`` and
+  ``vllm.lora.layers.base_linear`` — upstream PR #66547 views ``[batch, seq,
+  hidden]`` activations as 2D before every linear ``quant_method.apply`` and
+  views the output back to 3D.  In ``RowParallelLinear`` that 3D output is a
+  view of the 2D GEMM result, and ``HpuCommunicator.all_reduce`` reduces it in
+  place.  In lazy mode an in-place collective on a view is materialized and
+  written back to its base around every all-reduce, so TP>1 decode is slower
+  (~6.5% output throughput on llama3.3-70B TP4 bf16); single-card and
+  torch.compile runs are not affected.  We call ``apply`` on the activation as
+  passed, as before that PR.  Remove this once in-place collectives on views
+  are as fast as on plain tensors in lazy mode on Gaudi, or once upstream lets
+  a platform opt out of the 2D view; re-measure TP4 decode throughput first.
 """
 
 import functools
@@ -366,6 +384,27 @@ def _patch_batched_count_greater_than() -> None:
         _mod.batched_count_greater_than = _hpu_batched_count_greater_than
 
 
+def _hpu_apply_unflattened(fn: Callable[[Any], torch.Tensor], x: Any) -> torch.Tensor:
+    """HPU replacement for ``apply_flattened``: call ``fn`` on ``x`` as passed."""
+    return fn(x)
+
+
+def _patch_linear_apply_flattened() -> None:
+    """Replace ``apply_flattened`` in the modules that call it.
+
+    Deferred to ``load_general_plugins`` time so the ``vllm.model_executor``
+    import runs after platform initialisation.  The LoRA module imports the
+    function by name, so it is replaced there as well.
+    """
+    for _name in ("vllm.model_executor.layers.linear", "vllm.lora.layers.base_linear"):
+        try:
+            _mod = importlib.import_module(_name)
+        except ImportError:
+            continue
+        if hasattr(_mod, "apply_flattened"):
+            _mod.apply_flattened = _hpu_apply_unflattened  # type: ignore[attr-defined]
+
+
 _GRANITE_LEGACY_LAYER_ALIASES = {
     "full_attention": "attention",
     "linear_attention": "mamba",
@@ -448,10 +487,11 @@ def _patch_mamba_bind_kv_cache() -> None:
     * If ``vllm.model_executor.layers.mamba.abstract.MambaBase`` cannot be
       imported or has no ``bind_kv_cache`` attribute (import-path or API
       change), skip silently — nothing to patch.
-    * If the upstream method no longer calls ``.squeeze(`` (upstream reverted
-      to a direct assignment), skip — the AttributeError this patch works
-      around can no longer occur, and overwriting would only risk masking a
-      future upstream change.
+    * If the upstream method neither calls ``.squeeze(`` (PR #44456) nor
+      ``.split_states(`` (the later byte-page ``MambaSpec.split_states``
+      unpacking), skip — upstream went back to a direct assignment, the
+      AttributeError this patch works around can no longer occur, and
+      overwriting would only risk masking a future upstream change.
 
     Deferred to ``load_general_plugins`` time so the ``vllm.model_executor``
     import chain runs after the platform is ready.
@@ -470,14 +510,15 @@ def _patch_mamba_bind_kv_cache() -> None:
     if upstream is _hpu_mamba_bind_kv_cache:
         return  # Already installed (idempotent within this process).
 
-    # Only patch when the upstream body still does the squeeze-based unpacking
-    # that trips on HPU's pre-split tuple; otherwise leave upstream untouched.
+    # Only patch when the upstream body still unpacks a single byte page
+    # (squeeze, then split_states), which trips on HPU's pre-split tuple;
+    # otherwise leave upstream untouched.
     try:
         source = inspect.getsource(upstream)
     except (OSError, TypeError):
         source = ""  # Builtin/C or source unavailable — assume it needs the patch.
-    if source and ".squeeze(" not in source:
-        return  # Upstream no longer squeezes — the tuple crash cannot occur.
+    if source and ".squeeze(" not in source and ".split_states(" not in source:
+        return  # Upstream no longer unpacks a byte page — the tuple crash cannot occur.
 
     MambaBase.bind_kv_cache = _hpu_mamba_bind_kv_cache
 
@@ -623,18 +664,18 @@ def _patch_get_num_layers_by_block_type() -> None:
 
 
 def _patch_use_sequence_parallel_moe() -> None:
-    """Restore the ``data_parallel_size > 1`` guard on ``use_sequence_parallel_moe``.
+    """Keep the ``data_parallel_size > 1`` guard on ``use_sequence_parallel_moe``.
 
     vllm PR #48036 removed ``and self.data_parallel_size > 1`` from
     ``ParallelConfig.use_sequence_parallel_moe`` to enable SP-MoE for DSv3.2 +
-    MTP on a single node. On HPU that flips SP-MoE on for plain EP + TP>1 +
-    DP==1 setups (e.g. Kimi-K2.6 / DeepSeek MLA), whose reduce_scatter /
-    sequence_parallel_chunk reshaping the HPU MLA rotary and RMSNorm ops cannot
-    yet handle, crashing the forward pass. Until those ops support the SP-MoE
-    layout, re-add the DP>1 guard so single-node EP behaves as before.
+    MTP on a single node; at the time that crashed plain EP + TP>1 + DP==1 runs
+    on HPU (e.g. Kimi-K2.6 / DeepSeek MLA). Upstream has the guard again, so
+    this is a no-op at the current pin; it stays as a fallback should the guard
+    go away again. The HPU DeepSeek-V2 forward handles the SP-MoE layout; the
+    HPU Qwen3-Next and Qwen3.5 forwards do not yet.
 
     Guarded by ``inspect.getsource`` so this becomes a no-op if upstream
-    restores the guard or the property's shape changes.
+    keeps the guard or the property's shape changes.
     """
     import inspect
 
@@ -915,6 +956,60 @@ def _hpu_sdpa_attention_forward(
     return attn_output, None
 
 
+@torch.no_grad()
+def _hpu_gemma4_vision_rope_forward(self, x: torch.Tensor, position_ids: torch.Tensor):
+    """Gemma4 vision RoPE as in transformers <= 5.18."""
+    inv_freq_expanded = self.inv_freq[None, ...].to(device=x.device, dtype=torch.float32)
+    position_ids_expanded = position_ids[..., None].float()
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        freqs = position_ids_expanded @ inv_freq_expanded
+        cos = freqs.cos() * self.attention_scaling
+        sin = freqs.sin() * self.attention_scaling
+    cos = self.recomposition_frequencies(cos)
+    sin = self.recomposition_frequencies(sin)
+    return cos.to(x.dtype), sin.to(x.dtype)
+
+
+def _patch_gemma4_vision_rotary_embedding() -> None:
+    try:
+        from transformers.models.gemma4 import modeling_gemma4
+    except ImportError:
+        return
+    rope_cls = getattr(modeling_gemma4, "Gemma4VisionRotaryEmbedding", None)
+    if rope_cls is None or not hasattr(rope_cls, "recomposition_frequencies"):
+        return
+    rope_cls.forward = _hpu_gemma4_vision_rope_forward
+
+
+def _transformers_backend_build_refusal(backend_cls: str, vllm_config) -> str:
+    model_config = vllm_config.model_config
+    archs = ", ".join(getattr(model_config.hf_config, "architectures", None) or ["?"])
+    if getattr(model_config, "is_submodel_config", False):
+        what = f"the inner {archs} model of {model_config.model} ({model_config.architecture})"
+    else:
+        what = f"{model_config.model} ({archs})"
+    return f"HPU does not support: the Transformers modeling backend ({backend_cls}), which vLLM builds for {what}."
+
+
+def _hpu_refuse_transformers_backend(self, *, vllm_config, prefix: str = "") -> None:
+    raise ValueError(_transformers_backend_build_refusal(type(self).__name__, vllm_config))
+
+
+def _patch_transformers_backend_guard() -> None:
+    """Refuse to build any Transformers modeling backend model, before its weights load.
+
+    Its attention adapter assumes flattened tokens and fails on the HPU [batch, seq] layout. The platform refuses
+    top-level backend models at startup; this also catches inner models a native composite model builds on the
+    backend (e.g. a Gemma 1 text config inside PaliGemma). Every backend class (causal, MoE, multimodal, pooling,
+    MTP) runs Base.__init__ first, however the class was reached.
+    """
+    try:
+        from vllm.model_executor.models.transformers import base
+    except ImportError:
+        return
+    base.Base.__init__ = _hpu_refuse_transformers_backend
+
+
 def _patch_sdpa_attention_forward() -> None:
     """Replace transformers' ``sdpa_attention_forward`` with HPU-optimized version.
 
@@ -986,7 +1081,7 @@ def _kimi_patch_not_applicable(name: str) -> None:
 
 
 def _kimi_patches_log_installed() -> None:
-    _kimi_patch_logger().info("Kimi-K3 patches installed: %s", ", ".join(_KIMI_PATCHES_INSTALLED))
+    _kimi_patch_logger().debug("Kimi-K3 patches installed: %s", ", ".join(_KIMI_PATCHES_INSTALLED))
 
 
 def _kimi_patches_log_failed(only=None) -> None:
@@ -1009,7 +1104,7 @@ _KIMI_PATCHES_WARNED: set[str] = set()
 _KIMI_K3_MODULE = "vllm.models.kimi_k3"
 _KIMI_K3_ARCHITECTURES = KIMI_K3_ARCHITECTURES
 # Patches that act in the process which builds the config (APIServer, EngineCore), not only in model workers.
-_KIMI_CONFIG_PATCHES = ("hybrid_config", "k3_arch")
+_KIMI_CONFIG_PATCHES = ("hybrid_config", "k3_arch", "video_frame_cap")
 
 
 def _is_kimi_k3_model(model) -> bool:
@@ -1090,7 +1185,7 @@ def ensure_kimi_k3_patches(model_config) -> None:
                 _KIMI_PATCHES_INSTALLED.remove(name)
             _KIMI_PATCHES_FAILED.setdefault(name, "not live on the vllm.models.kimi_k3 classes after the retry")
     log = _kimi_patch_logger()
-    log.info("Kimi-K3 patches installed (retry before get_model): %s", ", ".join(_KIMI_PATCHES_INSTALLED))
+    log.debug("Kimi-K3 patches installed (retry before get_model): %s", ", ".join(_KIMI_PATCHES_INSTALLED))
     missing = [name for name, ok in live.items() if not ok]
     if missing:
         log.warning("Kimi-K3 patches not live after the retry: %s", ", ".join(missing))
@@ -1228,9 +1323,17 @@ def _patch_kimi_k3_hybrid_config() -> None:
 
             def _hpu_post_init(self, *args, **kwargs):
                 orig_post_init(self, *args, **kwargs)
+                if _is_kimi_k3_config(self):
+                    try:
+                        from vllm_gaudi.models.kimi_k3_video import limit_video_loader_frames
+                        limit_video_loader_frames(self)
+                        _kimi_patch_ok("video_frame_cap")
+                    except Exception:  # the frame cap must not fail the config build
+                        _kimi_patch_failed("video_frame_cap")
                 _report_kimi_config_patches(self)
                 if _is_kimi_k3_config(self):
                     mark_kimi_k3_seen()
+                    _log_kimi_k3_settings()
                 # Ensure KimiMoE does not pad moe_intermediate_size from 3072 to 4096 under EP
                 # (saves device memory on every card)
                 if _is_kimi_k3_config(self):
@@ -1278,6 +1381,8 @@ def _kimi_k3_runner_class(base: type) -> type:
         try:
             return base.__getattr__(self, name)  # type: ignore[attr-defined]
         except AttributeError:
+            if name == "quant_method":
+                raise  # loaders would process the runner as if it owned the expert weights
             # __dict__ lookup (a submodule lives in _modules): no recursion into __getattr__ while the runner is built
             routed = self.__dict__.get("_modules", {}).get("routed_experts", self.__dict__.get("routed_experts"))
             if routed is not None and hasattr(routed, name):
@@ -1452,7 +1557,7 @@ def _patch_kimi_linear_weights() -> None:
 def _patch_kimi_attn_res() -> None:
     """Pure PyTorch fallback for Kimi-K3 attn_res when Triton is disabled on HPU."""
     try:
-        from vllm_gaudi.ops.hpu_kda_pytorch import attn_res_torch as _torch_attn_res
+        from vllm_gaudi.ops.hpu_kda_pytorch import attn_res_bank, attn_res_torch as _torch_attn_res
 
         try:
             import vllm.models.kimi_k3.amd.ops.attn_res as _attn_res_mod
@@ -1480,7 +1585,7 @@ def _patch_kimi_attn_res() -> None:
                 return _torch_attn_res(
                     prefix_sum,
                     delta,
-                    block_residual,
+                    attn_res_bank(block_residual),
                     norm.weight,
                     proj.weight.squeeze(0),
                     None if output_norm is None else output_norm.weight,
@@ -1498,6 +1603,25 @@ def _patch_kimi_attn_res() -> None:
         _kimi_patch_ok("attn_res")
     except Exception:
         _kimi_patch_failed("attn_res")
+
+
+_kimi_k3_settings_logged = False
+
+
+def _log_kimi_k3_settings() -> None:
+    """Log the Kimi-K3 KDA prefill and video settings once per process, only when the served model is Kimi-K3."""
+    global _kimi_k3_settings_logged
+    if _kimi_k3_settings_logged:
+        return
+    _kimi_k3_settings_logged = True
+    try:
+        from vllm_gaudi.models.kimi_k3_kda import log_prefill_settings
+        from vllm_gaudi.models.kimi_k3_video import log_video_settings
+        log_prefill_settings()
+        log_video_settings()
+    except Exception:  # a settings log must not fail the config build
+        from vllm_gaudi.extension.logger import logger
+        logger().debug("Kimi-K3 settings log failed", exc_info=True)
 
 
 def _mark_kimi_k3_construction(model_cls: type, shared_layer_classes: tuple[type, ...]) -> None:
@@ -1530,6 +1654,11 @@ def _patch_kimi_k3_arch() -> None:
         _patch_kimi_attn_res()
         _patch_kimi_linear_weights()
         _patch_mla_bind_kv_cache()
+        from vllm.model_executor.models import config as _model_config
+        k3_config_cls = getattr(_model_config, "KimiK3ForConditionalGenerationConfig", None)
+        if k3_config_cls is not None:
+            # K3.1 shares the K3 quantization hook (MXFP4 experts instead of compressed-tensors)
+            _model_config.MODELS_CONFIG_MAP.setdefault("KimiK31ForConditionalGeneration", k3_config_cls)
         import vllm.models.kimi_k3 as k3_pkg
         import vllm.models.kimi_k3.amd.linear as _amd_linear
         import vllm.models.kimi_k3.amd.mla as _amd_mla
@@ -1547,13 +1676,17 @@ def _patch_kimi_k3_arch() -> None:
         from vllm.model_executor.models.registry import ModelRegistry
         ModelRegistry.register_model("KimiLinearForCausalLM", _amd_linear.KimiLinearForCausalLM)
         ModelRegistry.register_model("KimiK3ForConditionalGeneration", _amd_model.KimiK3ForConditionalGeneration)
+        ModelRegistry.register_model("KimiK31ForConditionalGeneration", _amd_model.KimiK3ForConditionalGeneration)
         ModelRegistry.register_model("KimiK3MTP", _amd_mtp.KimiK3MTP)
         _kimi_patch_installed("model_registration")
 
         # The K3 models build their language model under a submodel config that looks like a standalone Kimi-Linear
         # one: mark the construction and the Kimi-K3 instances of the classes shared with Kimi-Linear.
+        from vllm_gaudi.ops.hpu_kda_pytorch import find_kimi_decoder_layer_class
+        shared_classes = tuple(c for c in (_amd_linear.KimiLinearModel, _amd_linear.KimiMoE,
+                                           find_kimi_decoder_layer_class(_amd_linear)) if c is not None)
         for k3_cls in (_amd_model.KimiK3ForConditionalGeneration, _amd_mtp.KimiK3MTP):
-            _mark_kimi_k3_construction(k3_cls, (_amd_linear.KimiLinearModel, _amd_linear.KimiMoE))
+            _mark_kimi_k3_construction(k3_cls, shared_classes)
 
         # Monkey-patch KimiLinearModel.forward to ensure tokens/positions are 1D/2D
         # so block_residual is allocated with shape [num_tokens, attn_res_block_num, hidden_size].
@@ -1594,7 +1727,7 @@ def _patch_kimi_k3_arch() -> None:
                     # vLLM 28a5fba06+ passes `step` (5th positional argument) and reads step.layer(idx) per layer;
                     # ac7f3e11e has no such parameter, so it is forwarded only when given.
                     kwargs["step"] = step
-                return run_with_deferred_kda_state(
+                output = run_with_deferred_kda_state(
                     self,
                     orig_linear_model_forward,
                     self,
@@ -1604,10 +1737,42 @@ def _patch_kimi_k3_arch() -> None:
                     inputs_embeds=inputs_embeds,
                     **kwargs,
                 )
+                # pipeline parallel: send the plain block bank, not the (bank, bank_ms) layer state
+                residual = output.tensors.get("residual") if hasattr(output, "tensors") else None
+                if isinstance(residual, tuple):
+                    output["residual"] = residual[0]
+                return output
 
             _amd_linear.KimiLinearModel.forward = _safe_kimi_linear_model_forward
             _amd_linear.KimiLinearModel._patched_hpu_tokens = True
         _kimi_patch_installed("linear_model_tokens_1d")
+
+        # Kimi-K3.1 checkpoints carry DSA indexer tensors that the dense MLA built on HPU has no parameters for.
+        orig_linear_load_weights = getattr(_amd_linear.KimiLinearModel, "load_weights", None)
+        if orig_linear_load_weights is not None and not getattr(_amd_linear.KimiLinearModel, "_patched_skip_indexer",
+                                                                False):
+
+            def _load_weights_skip_indexer(self, weights):
+                if not getattr(self, "_hpu_kimi_k3", False):  # standalone Kimi-Linear: upstream loader
+                    return orig_linear_load_weights(self, weights)
+
+                def _without_indexer():
+                    warned = False
+                    for item in weights:
+                        if ".self_attn.indexer." in item[0]:
+                            if not warned:
+                                warned = True
+                                _kimi_patch_logger().warning(
+                                    "Kimi-K3: DSA is not supported on HPU, skipping the DSA indexer weights "
+                                    "(dense MLA attention is used)")
+                            continue
+                        yield item
+
+                return orig_linear_load_weights(self, _without_indexer())
+
+            _amd_linear.KimiLinearModel.load_weights = _load_weights_skip_indexer
+            _amd_linear.KimiLinearModel._patched_skip_indexer = True
+        _kimi_patch_installed("skip_dsa_indexer_weights")
 
         # out-of-place attn_res on the decoder layer (2D inputs, bank shape check): the in-place updates of the
         # upstream version do not survive the per-layer graph boundaries of torch.compile mode
@@ -1632,9 +1797,20 @@ def _patch_kimi_k3_arch() -> None:
             _amd_linear.KimiMoE.forward = _safe_moe_forward
             _amd_linear.KimiMoE._patched_moe_2d = True
         _kimi_patch_installed("kimi_moe_2d")
+        _patch_kimi_k3_video()
         _kimi_patch_ok("k3_arch")
     except Exception:
         _kimi_patch_failed("k3_arch")
+
+
+def _patch_kimi_k3_video() -> None:
+    """Add the video modality to the Kimi-K3 model (K3 only, see ``vllm_gaudi/models/kimi_k3_video.py``).
+
+    Depends on the K3 model registration of ``_patch_kimi_k3_arch``. Also hooks the K3 renderer, which the API server
+    builds after the plugin patches have run.
+    """
+    from vllm_gaudi.models.kimi_k3_video import install_kimi_k3_video
+    install_kimi_k3_video()
 
 
 def _hpu_mxfp4_routed_apply(layer, x, topk_weights, topk_ids, group_size):
@@ -1854,6 +2030,41 @@ def _patch_engine_core_sleep_host_guard() -> None:
     EngineCore.sleep = _hpu_sleep
 
 
+def _patch_sampling_params_spec_decode() -> None:
+    """Reject ``min_p`` and ``logit_bias`` with speculative decoding again.
+
+    vLLM #67061 deleted ``SamplingParams._validate_spec_decode`` because Model Runner V2 now applies both to drafts.
+    The HPU runner does not: with speculative decoding its logits processors are min_tokens only, so such a request
+    would be accepted and the two parameters silently ignored. This restores the deleted check where it ran.
+
+    ``logprob_token_ids`` is rejected there too: the HPU rejection sampler returns only top-k logprobs.
+    """
+    from vllm.exceptions import VLLMValidationError
+    from vllm.sampling_params import _SAMPLING_EPS, SamplingParams
+
+    original_verify = SamplingParams.verify
+    if getattr(original_verify, "_hpu_spec_decode_check", False):
+        return
+
+    @functools.wraps(original_verify)
+    def _hpu_verify(self, model_config, speculative_config, *args, **kwargs):
+        original_verify(self, model_config, speculative_config, *args, **kwargs)
+        if speculative_config is None:
+            return
+        if self.min_p > _SAMPLING_EPS or self.logit_bias:
+            raise VLLMValidationError("The min_p and logit_bias sampling parameters are not supported with "
+                                      "speculative decoding on HPU.")
+        if self.logprob_token_ids:
+            # Callers may not have set it themselves.
+            raise VLLMValidationError(
+                "logprob_token_ids is not supported with speculative decoding on HPU (beam search "
+                "allowed_token_ids and generative scoring label_token_ids set it).",
+                parameter="logprob_token_ids")
+
+    _hpu_verify._hpu_spec_decode_check = True  # type: ignore[attr-defined]
+    SamplingParams.verify = _hpu_verify
+
+
 class _RemoteTokenizerNoticeFilter:
     """Drop the 'Calling super().encode with ...' notice of the Kimi remote tokenizer (tokenization_kimi.py).
 
@@ -1883,8 +2094,8 @@ def apply() -> None:
     torch.accelerator.empty_cache = _hpu_accelerator_empty_cache
 
     # --- torch.accelerator.empty_host_cache ---
-    if hasattr(torch.accelerator, "empty_host_cache"):
-        torch.accelerator.empty_host_cache = _hpu_accelerator_empty_host_cache
+    # Installed even when absent: upstream now calls it without an AttributeError guard.
+    torch.accelerator.empty_host_cache = _hpu_accelerator_empty_host_cache
 
     # --- torch._C._host_emptyCache ---
     if not hasattr(torch._C, "_host_emptyCache"):
@@ -1920,6 +2131,7 @@ def apply() -> None:
         _original_load_general()
         _patch_cleanup_dist_env_and_memory()
         _patch_batched_count_greater_than()
+        _patch_linear_apply_flattened()
         _patch_gather_logprobs()
         _patch_granite_hybrid_layer_types()
         _patch_get_num_layers_by_block_type()
@@ -1929,14 +2141,17 @@ def apply() -> None:
         _patch_mla_bind_kv_cache()
         _patch_free_blocks()
         _patch_sdpa_attention_forward()
+        _patch_gemma4_vision_rotary_embedding()
         _patch_inc_quantization_config()
         _patch_engine_core_sleep_host_guard()
+        _patch_sampling_params_spec_decode()
         _patch_mla_prefill_selector()
         _patch_moe_runner_delegation()
         _patch_latent_moe_runner_forward()
         _patch_kimi_k3_hybrid_config()
         _patch_kimi_k3_arch()
         _patch_compressed_tensors_mxfp4()
+        _patch_transformers_backend_guard()
 
     _load_general_with_hpu_patches._hpu_patches_wrapper = True  # type: ignore[attr-defined]
     _plugins_mod.load_general_plugins = _load_general_with_hpu_patches

@@ -1,11 +1,13 @@
 import torch
 from itertools import islice
 
-from vllm.distributed import get_pp_group
+from vllm.distributed import get_pp_group, tensor_model_parallel_all_gather
 from vllm.model_executor.models import deepseek_v2
 from vllm.model_executor.models.deepseek_v2 import (DeepseekV32IndexerCache, Indexer)
 from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
 from vllm.sequence import IntermediateTensors
+
+from vllm_gaudi.models.utils import sequence_parallel_chunk
 
 
 def _get_hpu_llama_4_scaling(original_max_position_embeddings: int, scaling_beta: float,
@@ -19,6 +21,19 @@ def _get_hpu_llama_4_scaling(original_max_position_embeddings: int, scaling_beta
 
 
 deepseek_v2._get_llama_4_scaling = _get_hpu_llama_4_scaling
+# Upstream's opaque chunk op has no HPU lowering (see vllm_gaudi/models/utils.py).
+deepseek_v2.sequence_parallel_chunk = sequence_parallel_chunk
+
+
+def _all_gather_tokens(hidden_states: torch.Tensor, residual: torch.Tensor,
+                       num_tokens: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather the TP chunks of a sequence-parallel layer back into full-token hidden states and residual."""
+    combined_states = torch.cat([hidden_states, residual], dim=-1)
+    combined_states = tensor_model_parallel_all_gather(combined_states, 0)
+    combined_states = combined_states[:num_tokens]
+    hidden_size = hidden_states.shape[-1]
+    hidden_states, residual = combined_states.split([hidden_size, hidden_size], dim=-1)
+    return hidden_states, residual
 
 
 def _hpu_deepseek_v2_model_forward(
@@ -28,16 +43,15 @@ def _hpu_deepseek_v2_model_forward(
     intermediate_tensors: IntermediateTensors | None,
     inputs_embeds: torch.Tensor | None = None,
 ) -> torch.Tensor | IntermediateTensors:
-    """HPU DeepseekV2Model.forward without the TP sequence-parallel all-gather.
+    """HPU DeepseekV2Model.forward.
 
-    Upstream vllm #46635 (5c91039c41) added a ``torch.cat([hidden_states,
-    residual])`` all-gather block gated on ``hidden_states.shape[0] !=
-    positions.shape[0]``. That guard assumes the GPU shape contract (flat 2D
-    hidden_states, 1D positions). On HPU ``positions`` is 2D ``[bs, seq]`` while
-    ``DeepseekV2MoE.forward`` returns a flattened ``[bs*seq, H]``, so the guard
-    fires spuriously for any prompt and crashes cat'ing a 2D tensor with a 3D
-    residual. HPU handles MoE parallelism in its own kernels, so this block is
-    dead here — restore the pre-#46635 plain loop.
+    Upstream all-gathers the hidden states whenever ``hidden_states.shape[0] != positions.shape[0]``, assuming flat
+    ``[num_tokens, hidden]`` states and 1D positions. On HPU ``positions`` is 2D ``[bs, seq]`` while
+    ``DeepseekV2MoE.forward`` returns ``[bs*seq, H]``, so that check fires for any prompt. Without sequence-parallel
+    MoE no layer chunks tokens and the all-gathers are skipped. With it, the states and positions are flattened to
+    tokens (positions as ``[num_tokens, 1]``, which the HPU rotary embedding accepts), so the upstream decoder layers
+    see the shapes they expect, and the all-gathers below follow an explicit flag rather than the shapes: the chunk of
+    a 1-token step has one row per TP rank (sequence_parallel_chunk pads), so its shape matches the full states.
     """
     if get_pp_group().is_first_rank:
         if inputs_embeds is not None:
@@ -65,20 +79,45 @@ def _hpu_deepseek_v2_model_forward(
     else:
         llama_4_scaling = None
 
+    sequence_parallel = _stage_uses_sequence_parallel_moe(self)
+    num_tokens = positions.numel()
+    if sequence_parallel:
+        positions = positions.reshape(num_tokens, 1)
+        hidden_states = hidden_states.reshape(num_tokens, -1)
+        if residual is not None:
+            residual = residual.reshape(num_tokens, -1)
+    # Whether hidden_states and residual hold this TP rank's chunk of the tokens (output of a sequence-parallel layer).
+    chunked = False
+
     aux_hidden_states = []
     for idx, layer in enumerate(
             islice(self.layers, self.start_layer, self.end_layer),
             start=self.start_layer,
     ):
+        # A dense layer needs the whole states. A sequence-parallel layer gathers a chunked input itself, but tells
+        # it by its shape, which a 1-token step does not show: gather that one here.
+        if chunked and (not layer.use_sequence_parallel_moe or hidden_states.shape[0] == num_tokens):
+            hidden_states, residual = _all_gather_tokens(hidden_states, residual, num_tokens)
+            chunked = False
         if idx in self.aux_hidden_state_layers:
             # residual is None before the first layer runs (first PP rank);
             # treat it as zero so the pre-residual hidden state is just
             # hidden_states.
-            aux_hidden_states.append(hidden_states if residual is None else hidden_states + residual)
+            aux_hidden_state = hidden_states if residual is None else hidden_states + residual
+            if chunked:
+                aux_hidden_state = tensor_model_parallel_all_gather(aux_hidden_state, 0)[:num_tokens]
+            aux_hidden_states.append(aux_hidden_state)
         hidden_states, residual = layer(positions, hidden_states, residual, llama_4_scaling)
+        chunked = sequence_parallel and layer.use_sequence_parallel_moe
 
     if not get_pp_group().is_last_rank:
+        if chunked:
+            # PP transport expects full-token tensors replicated across TP ranks.
+            hidden_states, residual = _all_gather_tokens(hidden_states, residual, num_tokens)
         return IntermediateTensors({"hidden_states": hidden_states, "residual": residual})
+
+    if chunked:
+        hidden_states, residual = _all_gather_tokens(hidden_states, residual, num_tokens)
 
     hidden_states, _ = self.norm(hidden_states, residual)
     if len(aux_hidden_states) > 0:
@@ -86,6 +125,28 @@ def _hpu_deepseek_v2_model_forward(
     return hidden_states
 
 
+def _stage_uses_sequence_parallel_moe(model) -> bool:
+    """Whether any layer of this pipeline stage runs sequence-parallel MoE.
+
+    Decided once in DeepseekV2Model.__init__. Subclasses that build their model with nn.Module.__init__ instead
+    (UnlimitedOCR2Model, EagleMistralLarge3Model) do not have the attribute: work it out from the layers then.
+    """
+    cached = getattr(model, "hpu_sequence_parallel_moe", None)
+    if cached is not None:
+        return cached
+    return any(layer.use_sequence_parallel_moe for layer in islice(model.layers, model.start_layer, model.end_layer))
+
+
+_orig_deepseek_v2_model_init = deepseek_v2.DeepseekV2Model.__init__
+
+
+def _hpu_deepseek_v2_model_init(self, *args, **kwargs) -> None:
+    _orig_deepseek_v2_model_init(self, *args, **kwargs)
+    # Fixed for the model's lifetime.
+    self.hpu_sequence_parallel_moe = _stage_uses_sequence_parallel_moe(self)
+
+
+deepseek_v2.DeepseekV2Model.__init__ = _hpu_deepseek_v2_model_init
 # Applies to DeepseekV2/V3/Deepseek/GlmMoe/DSA — all share model_cls = DeepseekV2Model.
 deepseek_v2.DeepseekV2Model.forward = _hpu_deepseek_v2_model_forward
 

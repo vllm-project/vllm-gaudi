@@ -31,7 +31,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.config import VllmConfig
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
-from vllm.model_executor.models.utils import (maybe_prefix, cast_overflow_tensors)
+from vllm.model_executor.models.utils import (StageMissingLayer, maybe_prefix, cast_overflow_tensors)
 
 from vllm.multimodal.inputs import MultiModalFieldConfig
 
@@ -501,7 +501,10 @@ class HpuQwen2_5_VLForConditionalGeneration(Qwen2_5_VLForConditionalGeneration):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
-        if hasattr(self, "visual") and self.visual is not None:
+        # Upstream leaves a StageMissingLayer when this rank runs no vision tower (a later pipeline stage, or image
+        # and video limits of 0). Keep it: its rotary embedding sits on the meta device in get_rope's cache, and a
+        # real tower built here would get that cached module and fail to move to the device.
+        if getattr(self, "visual", None) is not None and not isinstance(self.visual, StageMissingLayer):
             self.visual = Qwen2_5_VisionTransformerStaticShape(
                 self.config.vision_config,
                 norm_eps=getattr(self.config, "rms_norm_eps", 1e-6),

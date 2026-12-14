@@ -20,6 +20,7 @@ from vllm.v1.attention.backend import (AttentionBackend, AttentionImpl, Attentio
                                        AttentionType, MultipleOf)
 from vllm.model_executor.layers.attention.mla_attention import (MLACommonImpl)
 from vllm.model_executor.utils import replace_parameter
+from vllm_gaudi.attention.backends.mla_utils import assemble_prefill_kv
 from vllm_gaudi.attention.ops.hpu_paged_attn import (HPUPagedAttention, HPUPagedAttentionMetadata,
                                                      HPUPagedAttentionMetadataBuilder)
 
@@ -292,15 +293,8 @@ class HPUMLAImpl(MLACommonImpl[HPUAttentionMetadata], torch.nn.Module):
             latent_vec_k = current
         # =========================== #
 
-        k_c_normed, k_pe = latent_vec_k.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
-        k_pe = k_pe.view(-1, 1, self.qk_rope_head_dim)
-
-        kv_nope = self.kv_b_proj(k_c_normed)[0]\
-            .view(-1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim)
-        k_nope, v = kv_nope\
-            .split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
-
-        k = torch.cat((k_nope, k_pe.expand((*k_nope.shape[:-1], -1))), dim=-1)
+        k, v = assemble_prefill_kv(latent_vec_k, self.kv_b_proj, self.kv_lora_rank, self.qk_rope_head_dim,
+                                   self.num_heads, self.qk_nope_head_dim, self.v_head_dim)
 
         if not self.use_merged_prefill:
             assert attn_metadata.seq_lens_tensor is not None, \
@@ -376,7 +370,9 @@ class HPUMLAImpl(MLACommonImpl[HPUAttentionMetadata], torch.nn.Module):
         """Attend with an absorbed query to top-k physical latent-cache slots.
 
         q contains [q_nope @ W_UK_T, q_rope]. Return latent values for the
-        owning MLA layer's W_UV projection. A slot of -1 denotes padding.
+        owning MLA layer's W_UV projection. A slot of -1 denotes padding;
+        scoring runs in the query dtype (within a few bf16 ulps of the fp32
+        scoring path), and an all-padding row still yields exact zeros.
         """
         if isinstance(k_cache, tuple):
             k_cache = k_cache[0]
@@ -387,9 +383,10 @@ class HPUMLAImpl(MLACommonImpl[HPUAttentionMetadata], torch.nn.Module):
 
         flat_idx = topk_indices.clamp(min=0).reshape(-1)
         selected = k_cache[flat_idx].view(batch_size, topk, self.kv_lora_rank + self.qk_rope_head_dim)
-        logits = torch.bmm(q, selected.transpose(1, 2)).float() * self.scale
-        logits = logits.masked_fill(pad_mask.unsqueeze(1), torch.finfo(torch.float32).min)
-        attn = logits.softmax(dim=-1).masked_fill(pad_mask.unsqueeze(1), 0).to(q.dtype)
+        logits = torch.bmm(q, selected.transpose(1, 2)).mul_(self.scale)
+        logits.masked_fill_(pad_mask.unsqueeze(1), float("-inf"))
+        attn = logits.softmax(dim=-1)
+        attn.masked_fill_(pad_mask.unsqueeze(1), 0)
         out = torch.bmm(attn, selected[..., :self.kv_lora_rank])
         return out.reshape(batch_size, self.num_heads * self.kv_lora_rank)
 
