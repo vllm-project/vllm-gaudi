@@ -1247,6 +1247,7 @@ class HPUCompressedTensorsConfig(CompressedTensorsConfig):
         transform_config: dict[str, Any] | None = None,
         total_num_heads: int | None = None,
         total_num_kv_heads: int | None = None,
+        moe_sparsity_config: dict[str, Any] | None = None,
     ):
         super().__init__(
             target_scheme_map,
@@ -1257,6 +1258,7 @@ class HPUCompressedTensorsConfig(CompressedTensorsConfig):
             transform_config,
             total_num_heads,
             total_num_kv_heads,
+            moe_sparsity_config=moe_sparsity_config,
         )
         # Fix https://github.com/vllm-project/vllm/pull/30141
         # LLMC overrides the `kv_cache_dtype` to 'fp8', while HPU uses 'fp8_inc'.
