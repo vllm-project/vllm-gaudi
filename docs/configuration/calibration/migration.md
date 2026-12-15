@@ -77,7 +77,7 @@ The old scripts read a `.pkl` dataset (`-d`) or downloaded a Hugging Face datase
 | Multi-node `QUANT_CONFIG` | You exported `QUANT_CONFIG` to a shared buffer file on every node before `ray start`. | The tool sets `QUANT_CONFIG` for each phase and the plugin forwards it to the Ray workers. `--quant-config-buffer` keeps the old buffer approach available. See [Shared Config Buffer](advanced.md#shared-config-buffer). |
 | Result check | None. | The tool checks that every rank wrote its measurement files, runs a smoke evaluation of the quantized model, and writes `calibration_manifest.json`. |
 | Rerun into the same output directory | INC kept the scale files of the earlier run and computed scales only for modules missing from them. | The tool removes the earlier measurement and scale files before MEASURE, and the scale files before QUANTIZE. |
-| Expert parallel serving | The scripts printed no serve command. | With `--expand-to-ep`, the printed serve command always adds `--enable-expert-parallel` when the run used expert parallelism (for example, with the `deepseek` preset) and the world size for serving is greater than 1. |
+| Expert parallel serving | The scripts printed no serve command. | The printed serve command adds `--enable-expert-parallel` in two cases: always with `--expand-to-ep`, and when the run used expert parallelism (for example, with the `deepseek` preset) and the world size for serving is greater than 1. |
 
 ## Dependencies
 
