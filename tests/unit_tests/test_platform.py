@@ -713,6 +713,41 @@ def test_features_without_pipeline_parallel_support_fail_at_startup(feature, ena
         _run_check_and_update_config(vllm_config)
 
 
+def _ngram_spec():
+    return _spec_config(method="ngram", speculator_config=None, draft_model_config=None)
+
+
+@pytest.mark.parametrize("pipeline_parallel_size", [1, 2])
+def test_ngram_with_pipeline_parallelism_passes_startup_with_hpu_scheduler(pipeline_parallel_size):
+    """Ngram drafts need HPUScheduler's draft deferral with PP; without PP the upstream scheduler stays."""
+    from vllm_gaudi.platform import HPU_SCHEDULER_CLS
+
+    vllm_config = _engine_config(pipeline_parallel_size=pipeline_parallel_size, speculative_config=_ngram_spec())
+    _run_check_and_update_config(vllm_config)
+    expected = HPU_SCHEDULER_CLS if pipeline_parallel_size > 1 else None
+    assert vllm_config.scheduler_config.scheduler_cls == expected
+
+
+def test_ngram_with_pipeline_parallelism_and_a_custom_scheduler_fails_at_startup():
+    vllm_config = _engine_config(pipeline_parallel_size=2, speculative_config=_ngram_spec())
+    vllm_config.scheduler_config.scheduler_cls = "my.Scheduler"
+    feature = "ngram speculative decoding with pipeline parallelism and a custom scheduler"
+    with pytest.raises(ValueError, match=f"HPU does not support: {re.escape(feature)}\\."):
+        _run_check_and_update_config(vllm_config)
+
+
+def test_ngram_with_pipeline_parallelism_accepts_an_hpu_scheduler_subclass():
+    from vllm_gaudi.v1.core.sched.hpu_scheduler import HPUScheduler
+
+    class MyScheduler(HPUScheduler):
+        pass
+
+    vllm_config = _engine_config(pipeline_parallel_size=2, speculative_config=_ngram_spec())
+    vllm_config.scheduler_config.scheduler_cls = MyScheduler
+    _run_check_and_update_config(vllm_config)
+    assert vllm_config.scheduler_config.scheduler_cls is MyScheduler
+
+
 def test_multimodal_models_pass_startup_with_pipeline_parallelism():
     vllm_config = _engine_config(pipeline_parallel_size=2)
     vllm_config.model_config.is_multimodal_model = True
