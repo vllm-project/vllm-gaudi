@@ -18,6 +18,9 @@ class HPUScheduler(Scheduler):
     draft deferral below.
     """
 
+    # Default for a scheduler built without __init__ (upstream tests use object.__new__): no draft deferral.
+    _defer_drafts: bool = False
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         # With pipeline parallelism the engine takes a step's drafts right after scheduling the next batch, often
@@ -47,7 +50,7 @@ class HPUScheduler(Scheduler):
     def update_from_output(self, scheduler_output: SchedulerOutput,
                            model_runner_output: ModelRunnerOutput) -> dict[int, EngineCoreOutputs]:
         outputs = super().update_from_output(scheduler_output, model_runner_output)
-        if self._deferred_drafts:
+        if self._defer_drafts and self._deferred_drafts:
             ready_ids: list[str] = []
             ready_drafts: list[list[int]] = []
             for req_id in scheduler_output.num_scheduled_tokens:
