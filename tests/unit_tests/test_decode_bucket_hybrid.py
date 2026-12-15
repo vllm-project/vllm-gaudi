@@ -447,3 +447,30 @@ def test_old_cap_causes_wrong_bucket_warmup():
     # Uncapped version hits the target exactly
     assert total_uncapped == target_bucket_ctx, (f"Uncapped version should produce exactly {target_bucket_ctx} blocks, "
                                                  f"got {total_uncapped}")
+
+
+@patch('vllm_gaudi.extension.bucketing.exponential.get_config')
+def test_min_decode_bs_pads_single_sequence_decode(mock_exp_config):
+    """min_decode_bs=2: no batch-size-1 buckets, and single-sequence lookups pad to 2."""
+    mock_exp_config.return_value = _MockConfig(use_contiguous_pa=False)
+
+    mgr = _make_bucketing_manager(block_size=128, max_model_len=32768, max_num_seqs=32, num_hpu_blocks=2252)
+    mgr.min_decode_bs = 2
+    mgr.generate_decode_buckets()
+
+    assert mgr.decode_buckets, "expected decode buckets to be generated"
+    assert min(bs for bs, _, _ in mgr.decode_buckets) == 2
+    assert mgr.find_decode_bucket(1, 1)[0] == 2
+    assert mgr.find_decode_bucket(1, mgr._fallback_max_ctx + 1)[0] >= 2
+    assert mgr.find_decode_bucket(3, 1)[0] >= 3
+
+
+@patch('vllm_gaudi.extension.bucketing.exponential.get_config')
+def test_min_decode_bs_default_keeps_batch_size_one(mock_exp_config):
+    mock_exp_config.return_value = _MockConfig(use_contiguous_pa=False)
+
+    mgr = _make_bucketing_manager(block_size=128, max_model_len=32768, max_num_seqs=32, num_hpu_blocks=2252)
+    mgr.generate_decode_buckets()
+
+    assert min(bs for bs, _, _ in mgr.decode_buckets) == 1
+    assert mgr.find_decode_bucket(1, 1)[0] == 1
