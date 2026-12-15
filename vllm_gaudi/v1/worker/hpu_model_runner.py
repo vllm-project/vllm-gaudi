@@ -3897,7 +3897,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if self.num_mamba_like_layers == 0 or len(self.kv_cache_config.kv_cache_groups) == 0:
             return 0
 
-        for gid, group in enumerate(self.kv_cache_config.kv_cache_groups):
+        # A pipeline stage can hold none of a group's layers; the whole model's groups keep the ids.
+        groups = self.kv_cache_config.global_kv_cache_groups or self.kv_cache_config.kv_cache_groups
+        for gid, group in enumerate(groups):
             if isinstance(next(iter(group.kv_cache_specs.values())), AttentionSpec):
                 return gid
 
@@ -8492,9 +8494,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # Pre-count GDN groups for compact allocation (shared by both
         # hybrid and naive_mamba_cache_sharing paths).
         if self.num_mamba_like_layers > 0 and self._compact_gdn_enabled:
-            self._num_gdn_groups = sum(
-                1 for g in kv_cache_config.kv_cache_groups
-                if is_mamba_group(g) and next(iter(g.kv_cache_specs.values())).mamba_type in _GDN_MAMBA_TYPES)
+            self._num_gdn_groups = sum(1 for g in kv_cache_config.kv_cache_groups
+                                       if is_mamba_group(g) and g.kv_cache_specs
+                                       and next(iter(g.kv_cache_specs.values())).mamba_type in _GDN_MAMBA_TYPES)
         # Profiling may request more sequences than max_num_seqs
         # (e.g. VLLM_PROFILE_DECODE=16,64 with max_num_seqs=1).
         # Ensure GDN compact tensors and free-list are large enough.
