@@ -460,7 +460,9 @@ class HpuPlatform(Platform):
         # told about: pooling is refused with a KV connector. --kv-offloading-size creates one only after this
         # hook runs, so it is checked as well. Of the speculative decoding methods only ngram, whose drafter runs on
         # the last stage and needs no model layers, is wired for pipeline parallelism, and only with HPUScheduler,
-        # which holds a step's drafts until its output is processed (see HPUScheduler). Ernie 4.5 VL MoE
+        # which holds a step's drafts until its output is processed (see HPUScheduler). It is refused on models
+        # with recurrent layers: the earlier stages do not learn how many drafts the last stage accepted, so their
+        # recurrent state would resume from the wrong token. Ernie 4.5 VL MoE
         # builds its visual token mask in embed_input_ids, which only the first stage runs, so later stages would
         # route image tokens to the text experts. Sequence-parallel MoE is refused for every model: no model has
         # been validated with it and pipeline parallelism on HPU.
@@ -469,6 +471,10 @@ class HpuPlatform(Platform):
                 unsupported.append("sequence-parallel MoE with pipeline parallelism")
             if spec is not None and getattr(spec, "method", None) != "ngram":
                 unsupported.append("speculative decoding with pipeline parallelism")
+            elif spec is not None and (getattr(model_config, "is_hybrid", False)
+                                       or getattr(model_config, "is_attention_free", False)):
+                unsupported.append(
+                    "ngram speculative decoding with pipeline parallelism on models with recurrent layers")
             elif spec is not None and not _is_hpu_scheduler(getattr(vllm_config.scheduler_config, "scheduler_cls",
                                                                     None)):
                 unsupported.append("ngram speculative decoding with pipeline parallelism and a custom scheduler")

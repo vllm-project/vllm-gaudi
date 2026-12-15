@@ -748,6 +748,21 @@ def test_ngram_with_pipeline_parallelism_accepts_an_hpu_scheduler_subclass():
     assert vllm_config.scheduler_config.scheduler_cls is MyScheduler
 
 
+@pytest.mark.parametrize("flag", ["is_hybrid", "is_attention_free"])
+@pytest.mark.parametrize("pipeline_parallel_size", [1, 2])
+def test_ngram_with_pipeline_parallelism_fails_at_startup_on_models_with_recurrent_layers(flag, pipeline_parallel_size):
+    """Earlier stages do not learn the accepted drafts, so their recurrent state would resume from the wrong token."""
+    vllm_config = _engine_config(pipeline_parallel_size=pipeline_parallel_size, speculative_config=_ngram_spec())
+    setattr(vllm_config.model_config, flag, True)
+    vllm_config.cache_config.mamba_page_size_padded = None
+    if pipeline_parallel_size == 1:
+        _run_check_and_update_config(vllm_config)
+        return
+    feature = "ngram speculative decoding with pipeline parallelism on models with recurrent layers"
+    with pytest.raises(ValueError, match=f"HPU does not support: {re.escape(feature)}\\."):
+        _run_check_and_update_config(vllm_config)
+
+
 def test_multimodal_models_pass_startup_with_pipeline_parallelism():
     vllm_config = _engine_config(pipeline_parallel_size=2)
     vllm_config.model_config.is_multimodal_model = True
