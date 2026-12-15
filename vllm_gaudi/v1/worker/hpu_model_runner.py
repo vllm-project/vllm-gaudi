@@ -1556,6 +1556,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # Async scheduling: for each running request skipped while its last id was a placeholder, that step's CPU
         # copy, its event and the request's row in it (None if it had none). Only the row is kept, not the map.
         self._pending_placeholder_repair: dict[str, tuple[torch.Tensor, torch.hpu.Event, Optional[int]]] = {}
+        # Pipeline parallelism, earlier stages: the drafts fed to each request in its last step. The scheduler sends
+        # only the ids after the accepted ones, so _update_states takes those from here.
+        self._pp_fed_drafts: dict[str, list[int]] = {}
         # Number of placeholders repaired by _repair_skipped_request_placeholder (read by tests).
         self.num_skipped_placeholder_repairs = 0
         self.use_aux_hidden_state_outputs = False
@@ -2737,6 +2740,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         for req_id in dropped_req_ids:
             req_state = self.requests.pop(req_id, None)
             self._pending_placeholder_repair.pop(req_id, None)
+            self._pp_fed_drafts.pop(req_id, None)
             # Speculative decoding's Mamba2 state slots: a resumed request computes its state again, from a
             # prefix cache hit if there is one (as upstream's cleanup_mamba_state_idx).
             self._mamba_num_accepted.pop(req_id, None)
@@ -2896,6 +2900,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 # because there's no direct communication between the first-
                 # stage worker and the last-stage worker.
                 new_token_ids = req_data.new_token_ids[i]
+                # The drafts the last stage accepted in the previous step are computed but not sent: they come first.
+                fed_drafts = self._pp_fed_drafts.pop(req_id, None)
+                if fed_drafts:
+                    num_accepted = min(num_computed_tokens - req_state.num_tokens, len(fed_drafts))
+                    if num_accepted > 0:
+                        req_state.output_token_ids.extend(fed_drafts[:num_accepted])
                 # Add the sampled token(s) from the previous step (if any).
                 # This doesn't include "unverified" tokens like spec tokens.
                 num_new_tokens = (num_computed_tokens + len(new_token_ids) - req_state.num_tokens)
@@ -3017,6 +3027,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self.input_batch.token_ids_cpu[req_index, start_index:end_index] = spec_token_ids
         # NOTE(woosuk): `num_tokens` here may include spec tokens.
         self.input_batch.num_tokens[req_index] = end_index
+        if not get_pp_group().is_last_rank:
+            self._pp_fed_drafts[req_id] = list(spec_token_ids)
 
     @staticmethod
     def _check_readded_request_inputs(req_id: str, req_state: CachedRequestState, num_computed_tokens: int) -> None:
