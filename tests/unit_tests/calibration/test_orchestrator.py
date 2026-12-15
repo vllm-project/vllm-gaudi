@@ -153,6 +153,22 @@ def test_failed_rerun_leaves_no_manifest_of_the_earlier_run(tmp_path):
     assert not manifest_path.exists()
 
 
+def test_rerun_with_invalid_user_config_keeps_the_earlier_calibration(tmp_path):
+    model_dir = tmp_path / "my-model"
+    run_calibration(args(tmp_path), FakeRunner(QWEN))
+    kept = {
+        p: p.read_text()
+        for p in (model_dir / "maxabs_quant_g3.json", model_dir / "g3" / "calibration_manifest.json")
+    }
+    dynamic = Path(
+        __file__).parents[3] / "calibration" / "quantization_config" / "maxabs_quant_dynamic_quantization.json"
+    with pytest.raises(ValueError, match="dynamic_quantization"):
+        run_calibration(args(tmp_path, quant_config=str(dynamic)), FakeRunner(QWEN))
+    with pytest.raises(FileNotFoundError):
+        run_calibration(args(tmp_path, measure_config=str(tmp_path / "missing.json")), FakeRunner(QWEN))
+    assert {p: p.read_text() for p in kept} == kept
+
+
 def test_rerun_removes_outputs_of_another_observer(tmp_path):
     stats = tmp_path / "my-model" / "g3"
     stats.mkdir(parents=True)
