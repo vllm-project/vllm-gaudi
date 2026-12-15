@@ -42,9 +42,16 @@ HPU_SCHEDULER_CLS = "vllm_gaudi.v1.core.sched.hpu_scheduler.HPUScheduler"
 
 
 def _is_hpu_scheduler(scheduler_cls: object) -> bool:
-    """Whether a scheduler_cls setting is HPUScheduler's qualname, or HPUScheduler or a subclass given as a class."""
+    """Whether a scheduler_cls setting, a class or its qualname, is HPUScheduler or a subclass."""
+    if scheduler_cls == HPU_SCHEDULER_CLS:
+        return True
     if isinstance(scheduler_cls, str):
-        return scheduler_cls == HPU_SCHEDULER_CLS
+        from vllm.utils.import_utils import resolve_obj_by_qualname
+        try:
+            scheduler_cls = resolve_obj_by_qualname(scheduler_cls)
+        except (ImportError, AttributeError, ValueError):
+            # A name that does not resolve cannot be HPUScheduler.
+            return False
     if isinstance(scheduler_cls, type):
         from vllm_gaudi.v1.core.sched.hpu_scheduler import HPUScheduler
         return issubclass(scheduler_cls, HPUScheduler)

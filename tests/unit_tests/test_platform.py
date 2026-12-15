@@ -19,6 +19,7 @@ Covers:
 """
 import os
 import re
+import sys
 from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import patch
@@ -746,6 +747,26 @@ def test_ngram_with_pipeline_parallelism_accepts_an_hpu_scheduler_subclass():
     vllm_config.scheduler_config.scheduler_cls = MyScheduler
     _run_check_and_update_config(vllm_config)
     assert vllm_config.scheduler_config.scheduler_cls is MyScheduler
+
+
+@pytest.mark.parametrize("subclass, refused", [(True, False), (False, True)])
+def test_ngram_with_pipeline_parallelism_resolves_a_scheduler_qualname(monkeypatch, subclass, refused):
+    """--scheduler-cls is a qualname: an HPUScheduler subclass named so passes, an upstream scheduler does not."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    from vllm_gaudi.v1.core.sched.hpu_scheduler import HPUScheduler
+
+    scheduler_cls = type("MyScheduler", (HPUScheduler if subclass else Scheduler, ), {})
+    # import_module returns what sys.modules holds.
+    monkeypatch.setitem(sys.modules, "my_schedulers", SimpleNamespace(MyScheduler=scheduler_cls))
+    vllm_config = _engine_config(pipeline_parallel_size=2, speculative_config=_ngram_spec())
+    vllm_config.scheduler_config.scheduler_cls = "my_schedulers.MyScheduler"
+    if not refused:
+        _run_check_and_update_config(vllm_config)
+        return
+    feature = "ngram speculative decoding with pipeline parallelism and a custom scheduler"
+    with pytest.raises(ValueError, match=f"HPU does not support: {re.escape(feature)}\\."):
+        _run_check_and_update_config(vllm_config)
 
 
 @pytest.mark.parametrize("flag", ["is_hybrid", "is_attention_free"])
