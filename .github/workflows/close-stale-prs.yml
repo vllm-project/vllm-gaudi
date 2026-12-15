@@ -1,4 +1,4 @@
-name: 'Close inactive PRs'
+name: 'Close inactive issues and PRs'
 
 on:
   schedule:
@@ -22,12 +22,22 @@ jobs:
         with:
           operations-per-run: 1000
 
-          days-before-issue-stale: -1
-          days-before-issue-close: -1
-
+          exempt-issue-labels: 'keep-open'
           exempt-pr-labels: 'keep-open'
           labels-to-add-when-unstale: 'unstale'
           labels-to-remove-when-stale: 'unstale'
+
+          days-before-issue-stale: 90
+          days-before-issue-close: 30
+          stale-issue-label: 'stale'
+          stale-issue-message: >
+            This issue has been automatically marked as stale because it has not
+            had any activity within 90 days. It will be automatically closed if no
+            further activity occurs within 30 days. Leave a comment if
+            you feel this issue should remain open. Thank you!
+          close-issue-message: >
+            This issue has been automatically closed due to inactivity. Please
+            feel free to reopen if you feel it is still relevant. Thank you!
 
           days-before-pr-stale: 90
           days-before-pr-close: 30
@@ -35,8 +45,9 @@ jobs:
           stale-pr-message: >
             This pull request has been automatically marked as stale because it
             has not had any activity within 90 days. It will be automatically
-            closed in 30 days if no further activity occurs. Leave a comment or
-            push a commit to keep it open, or add the `keep-open` label.
+            closed if no further activity occurs within 30 days. Leave a comment
+            if you feel this pull request should remain open. Thank you!
           close-pr-message: >
             This pull request has been automatically closed due to inactivity.
             Please feel free to reopen if you intend to continue working on it.
+            Thank you!
