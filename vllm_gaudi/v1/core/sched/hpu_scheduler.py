@@ -48,10 +48,23 @@ class HPUScheduler(Scheduler):
                            model_runner_output: ModelRunnerOutput) -> dict[int, EngineCoreOutputs]:
         outputs = super().update_from_output(scheduler_output, model_runner_output)
         if self._deferred_drafts:
-            req_ids = [r for r in scheduler_output.num_scheduled_tokens if r in self._deferred_drafts]
-            if req_ids:
-                # The base method skips finished requests and prefill chunks.
-                super().update_draft_token_ids(DraftTokenIds(req_ids, [self._deferred_drafts.pop(r) for r in req_ids]))
+            ready_ids: list[str] = []
+            ready_drafts: list[list[int]] = []
+            for req_id in scheduler_output.num_scheduled_tokens:
+                if req_id not in self._deferred_drafts:
+                    continue
+                request = self.requests.get(req_id)
+                if request is None or request.is_finished():
+                    del self._deferred_drafts[req_id]
+                    continue
+                # With PP >= 3 an older prefill chunk of the request can finish first: wait for the sampled token.
+                if request.num_computed_tokens >= request.num_tokens:
+                    continue
+                ready_ids.append(req_id)
+                ready_drafts.append(self._deferred_drafts.pop(req_id))
+            if ready_ids:
+                # The base method skips prefill chunks.
+                super().update_draft_token_ids(DraftTokenIds(ready_ids, ready_drafts))
         return outputs
 
     @cached_property

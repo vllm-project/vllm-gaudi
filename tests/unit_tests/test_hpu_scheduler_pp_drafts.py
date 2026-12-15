@@ -24,12 +24,12 @@ BLOCK_SIZE = 16
 PROMPT_LEN = 10
 
 
-def _make_scheduler(scheduler_cls, pipeline_parallel_size=2):
+def _make_scheduler(scheduler_cls, pipeline_parallel_size=2, max_num_batched_tokens=64):
     model_config = ModelConfig(model="facebook/opt-125m", dtype="float16", seed=42, max_model_len=1024)
     vllm_config = VllmConfig(
         model_config=model_config,
         scheduler_config=SchedulerConfig(max_num_seqs=16,
-                                         max_num_batched_tokens=64,
+                                         max_num_batched_tokens=max_num_batched_tokens,
                                          max_model_len=1024,
                                          async_scheduling=False,
                                          is_encoder_decoder=False),
@@ -57,10 +57,10 @@ def _make_scheduler(scheduler_cls, pipeline_parallel_size=2):
                          block_size=BLOCK_SIZE)
 
 
-def _add_request(scheduler, max_tokens=50):
+def _add_request(scheduler, max_tokens=50, prompt_len=PROMPT_LEN):
     sampling_params = SamplingParams(max_tokens=max_tokens, ignore_eos=True)
     kwargs = dict(request_id="r0",
-                  prompt_token_ids=list(range(PROMPT_LEN)),
+                  prompt_token_ids=list(range(prompt_len)),
                   sampling_params=sampling_params,
                   pooling_params=None,
                   mm_features=None)
@@ -135,6 +135,28 @@ def test_deferred_drafts_of_a_request_that_finishes_are_dropped():
     scheduler.update_draft_token_ids(DraftTokenIds(["r0"], [[7]]))
     scheduler.update_from_output(step_n, ModelRunnerOutput(req_ids=["r0"], sampled_token_ids=[[101]]))
     assert request.is_finished()
+    assert not scheduler._deferred_drafts
+
+
+def test_drafts_wait_for_the_last_prefill_chunk_when_an_older_chunk_finishes_first():
+    """PP=3: both prefill chunks are in flight when the drafts arrive, and the first chunk's output comes first."""
+    scheduler = _make_scheduler(HPUScheduler, pipeline_parallel_size=3, max_num_batched_tokens=16)
+    request = _add_request(scheduler, prompt_len=24)
+    first_chunk = scheduler.schedule()
+    last_chunk = scheduler.schedule()
+    assert first_chunk.num_scheduled_tokens == {"r0": 16}
+    assert last_chunk.num_scheduled_tokens == {"r0": 8}
+
+    scheduler.update_draft_token_ids(DraftTokenIds(["r0"], [[7]]))
+    scheduler.update_from_output(first_chunk, ModelRunnerOutput(req_ids=["r0"], sampled_token_ids=[[]]))
+    assert request.spec_token_ids == []
+    assert "r0" not in scheduler.schedule().num_scheduled_tokens
+
+    scheduler.update_from_output(last_chunk, ModelRunnerOutput(req_ids=["r0"], sampled_token_ids=[[100]]))
+    step = scheduler.schedule()
+    assert step.num_scheduled_tokens == {"r0": 2}
+    assert step.scheduled_spec_decode_tokens == {"r0": [7]}
+    assert _new_token_ids(step, "r0") == [100]
     assert not scheduler._deferred_drafts
 
 
