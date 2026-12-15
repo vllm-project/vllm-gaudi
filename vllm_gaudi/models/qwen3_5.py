@@ -14,12 +14,9 @@ from vllm_gaudi.ops.hpu_gdn_pytorch import (
 
 
 def _save_ssm_state(core_attn_out, final_state, ssm_state, state_indices):
-    """Persist GDN final_state into ssm_state cache for chunked prefill.
+    """Persist GDN final_state into the ssm_state cache (in-place index_copy_).
 
-    Must be @torch._dynamo.disable because HPU torch.compile silently
-    drops in-place index_copy_ to aliased state tensors.  Returns
-    core_attn_out as a pass-through so the compiled graph consumes
-    the call — HPU drops dynamo-disabled calls whose results are unused.
+    Returns core_attn_out unchanged.
     """
     safe_si = torch.remainder(state_indices, ssm_state.shape[0]).long()
     ssm_state.index_copy_(0, safe_si, final_state.to(device=ssm_state.device, dtype=ssm_state.dtype))
@@ -256,8 +253,6 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 prefill_num_seqs=prefill_num_seqs,
                 prefill_seq_len=prefill_seq_len,
             )
-            # State save in dynamo-disabled wrapper — index_copy_ is
-            # silently dropped by HPU torch.compile on aliased tensors.
             core_attn_out_result = _save_ssm_state(
                 core_attn_out_result,
                 final_state,

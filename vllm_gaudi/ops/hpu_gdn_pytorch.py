@@ -539,11 +539,6 @@ def hpu_fused_gdn_gating(
     return g.unsqueeze(0), beta_out.unsqueeze(0)
 
 
-def _eager_read_state(state: torch.Tensor, idx: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    """Eager-only state read — isolates index_select from compiled graph."""
-    return state.index_select(0, idx).to(dtype)
-
-
 def hpu_fused_recurrent_gated_delta_rule(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -607,8 +602,6 @@ def hpu_fused_recurrent_gated_delta_rule(
         else:
             final_state = initial_state if inplace_final_state else initial_state.clone()
 
-        # Compute state indices and read state eagerly BEFORE reshapes,
-        # so the graph break from _eager_read_state comes first.
         if ssm_state_indices is not None:
             sidx_raw = ssm_state_indices.reshape(-1).to(dtype=torch.long, device=device)
             num_slots = final_state.shape[0]
@@ -624,7 +617,7 @@ def hpu_fused_recurrent_gated_delta_rule(
             sidx_store = torch.remainder(
                 ssm_store_indices.reshape(-1).to(dtype=torch.long, device=device), final_state.shape[0])
 
-        h_batch = _eager_read_state(final_state, sidx, _GDN_COMPUTE_DTYPE)
+        h_batch = final_state.index_select(0, sidx).to(_GDN_COMPUTE_DTYPE)
 
         # Flatten token axis.
         # Compute dtype controlled by VLLM_GDN_COMPUTE_FP32 env var (default:
@@ -641,7 +634,6 @@ def hpu_fused_recurrent_gated_delta_rule(
 
         out_full = torch.zeros(num_seqs, HV, Vdim, dtype=v.dtype, device=device)
 
-        # Inline compute (no separate function boundary for this test).
         q_s = qf * scale
         h_batch = h_batch * torch.exp(gf).to(h_batch.dtype).unsqueeze(-1).unsqueeze(-1)
         proj = torch.matmul(h_batch, kf.unsqueeze(-1)).squeeze(-1)
@@ -649,7 +641,7 @@ def hpu_fused_recurrent_gated_delta_rule(
         h_batch = h_batch + v_new.unsqueeze(-1) * kf.unsqueeze(2)
         out_batch = torch.matmul(h_batch, q_s.unsqueeze(-1)).squeeze(-1)
 
-        # Direct index_copy_ (no eager wrapper for this test).
+        # In-place write of the new state.
         final_state.index_copy_(0, sidx_store, h_batch.to(final_state.dtype))
         out_full = out_batch.to(v.dtype)
 
