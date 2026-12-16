@@ -137,17 +137,20 @@ def test_sliced_path_sees_original_kv():
     assert sliced.kv_lens == [(65536, 65536)] and kernel.kv_lens == []
 
 
-def _check_against_fp32(q, k, v, out, rows):
+def _check_against_fp32(q, k, v, out, rows, tol=1e-2):
+    """Padded calls stay within ~3e-3 of fp32 on these inputs; unpadded ones are off by ~0.5 (median) or NaN."""
     heads, kv_heads, head_dim = q.size(2), k.size(2), q.size(3)
     q_len, kv_len, group = q.size(1), k.size(1), heads // kv_heads
     out = out.float().cpu()
     assert not torch.isnan(out).any()
     for row in rows:
-        for h in range(heads):
-            kk = k[0, :kv_len - q_len + row + 1, h // group].float()
-            vv = v[0, :kv_len - q_len + row + 1, h // group].float()
-            ref = torch.softmax((q[0, row, h].float() @ kk.T) * head_dim**-0.5, -1) @ vv
-            assert (out[0, row, h] - ref).abs().max().item() < 2e-2
+        allowed = kv_len - q_len + row + 1
+        kk = k[0, :allowed].float().repeat_interleave(group, dim=1)
+        vv = v[0, :allowed].float().repeat_interleave(group, dim=1)
+        ref = torch.einsum("nh,nhd->hd",
+                           torch.softmax(torch.einsum("hd,nhd->nh", q[0, row].float(), kk) * head_dim**-0.5, 0), vv)
+        err = (out[0, row] - ref).abs().max().item()
+        assert err < tol, (row, err)
 
 
 @pytest.mark.skipif(not _hpu_available(), reason="HPU device not available")
@@ -164,7 +167,7 @@ def test_unsliced_fsdpa_matches_fp32_reference(kv_len):
                                      head_dim=128,
                                      dtype=torch.bfloat16,
                                      device="hpu")
-    _check_against_fp32(q, k, v, out, rows=(0, 4096, 8191))
+    _check_against_fp32(q, k, v, out, rows=[*range(0, 8192, 64), 8191])
 
 
 @pytest.mark.skipif(not _hpu_available(), reason="HPU device not available")
