@@ -36,12 +36,16 @@ Legacy `VLLM_PROMPT_SEQ_BUCKET_*` aliases are still accepted for prompt query tu
 
 ## Bucketing Strategy for Very Long Contexts
 
-For very long prompts processed with chunked prefill, consider `VLLM_BUCKETING_STRATEGY=pad` instead of the default `exp`. Each prefill chunk attends to the context processed so far, and that context length is rounded up to a bucket. `exp` spaces context buckets exponentially, so near the maximum context they are far apart: in the configuration below, the two largest context buckets were 995 and 1984 blocks, so every chunk with more than 995 blocks of context ran at 1984 blocks. `pad` spaces context buckets at most `max_num_batched_tokens / block_size` blocks apart (64 blocks here), so the padded work stays close to the real context.
+For very long prompts processed with chunked prefill, consider `VLLM_BUCKETING_STRATEGY=pad` instead of the default `exp`. Each prefill chunk attends to the context processed so far, and that context length is rounded up to a bucket. `exp` spaces context buckets exponentially, so near the maximum context they are far apart: at `--max-model-len 131072` the two largest context buckets are 484 and 960 blocks, so every chunk with more than 484 blocks of context runs at 960 blocks. `pad` spaces context buckets at most `max_num_batched_tokens / block_size` blocks apart (64 blocks with the settings below), so the padded work stays close to the real context.
 
-Measured on Intel® Gaudi® 3 with `Qwen/Qwen3.8-27B-FP8`, TP=4, `--max-model-len 262144`, `--max-num-batched-tokens 8192`, `--block-size 128`, `--max-num-seqs 1`, prefix caching off, and full warm-up at startup. A prompt of about 248K tokens was sent five times to each server:
+Measured on Intel® Gaudi® 3 with `--block-size 128`, `--max-num-seqs 1`, prefix caching off, and full warm-up at startup. A prompt of about 124K tokens was sent several times to each server, and the table reports the median request latency (the prompt plus up to 32 output tokens) after the first request:
 
-- Request latency (the prompt plus up to 64 output tokens) was about 12% lower with `pad`. Every response was correct for both strategies.
-- Warm-up took about 4.3x longer with `pad`, which generated 751 prompt buckets against 156 for `exp`.
+| Model | TP | `--max-model-len` / `--max-num-batched-tokens` | `exp` latency | `pad` latency | `exp` warm-up (buckets) | `pad` warm-up (buckets) |
+|-------|----|-----------------------------------------------|---------------|---------------|-------------------------|-------------------------|
+| `meta-llama/Meta-Llama-3.1-8B-Instruct` | 1 | 131072 / 8192 | 58.8 s | 44.0 s (-25%) | 173 s (144) | 544 s (495) |
+| `meta-llama/Meta-Llama-3.1-70B-Instruct` | 4 | 130944 / 8064 | 76.9 s | 59.0 s (-23%) | 189 s (144) | 544 s (465) |
+
+Every response was correct for both strategies. The 70B run used `--gpu-memory-utilization 0.5`. Its `--max-model-len` and `--max-num-batched-tokens` are one block below the usual values so that no prefill bucket has a total KV length of exactly 65536 or 131072 tokens: for GQA models with two or more KV heads per card, FusedSDPA can return incorrect results at those lengths.
 
 Settings used:
 
@@ -52,11 +56,11 @@ export VLLM_HPU_FSDPA_SLICE_ENABLED=0
 
 No `VLLM_PROMPT_*` or `VLLM_DECODE_*` bucket settings were needed. With `pad`, the bucket ranges are derived from `max_model_len`, `max_num_batched_tokens`, `block_size`, and `max_num_seqs`.
 
-`pad` turns on FusedSDPA slicing by default, which reduces the device memory used by prompt attention. These measurements were taken with slicing turned off, which removes that saving.
+`pad` turns on FusedSDPA slicing by default, which reduces the device memory used by prompt attention. These measurements were taken with slicing turned off, which removes that saving. With slicing on, warm-up takes considerably longer.
 
 Trade-offs:
 
-- The number of `pad` context buckets grows linearly with `max_model_len`, while `exp` grows logarithmically, so the warm-up gap widens at larger maximum contexts.
+- Warm-up takes about 3x longer with `pad`. The number of `pad` context buckets grows linearly with `max_model_len`, while `exp` grows logarithmically, so the gap widens at larger maximum contexts.
 - With `VLLM_SKIP_WARMUP=true`, each bucket that was not warmed up is compiled the first time a request uses it, which slows that request.
 
 ## Batch Size Settings
