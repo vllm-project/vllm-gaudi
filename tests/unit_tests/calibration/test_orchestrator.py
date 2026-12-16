@@ -447,3 +447,16 @@ def test_subprocess_runner_reports_child_failure(tmp_path):
     with pytest.raises(CalibrationError, match="exit code"):
         orchestrator.subprocess_runner("bogus", {}, env, log)
     assert "Unknown phase" in log.read_text()
+
+
+def test_mixtral_quantizes_and_serves_with_a_bf16_kv_cache(tmp_path):
+    # With attention kept in BF16, inference on an FP8 KV cache fails with a dtype mismatch in index_copy_.
+    manifest = run_calibration(args(tmp_path / "preset"), FakeRunner(MIXTRAL))
+    assert manifest["model_args"]["quantize"]["kv_cache_dtype"] == "auto"
+    assert "--kv-cache-dtype auto" in manifest["serve_command"]
+    user = run_calibration(args(tmp_path / "user", engine_args={"kv_cache_dtype": "fp8_inc"}), FakeRunner(MIXTRAL))
+    assert user["model_args"]["quantize"]["kv_cache_dtype"] == "fp8_inc"
+    assert "--kv-cache-dtype fp8_inc" in user["serve_command"]
+    default = run_calibration(args(tmp_path / "default"), FakeRunner(QWEN))
+    assert default["model_args"]["quantize"]["kv_cache_dtype"] == "fp8_inc"
+    assert "--kv-cache-dtype fp8_inc" in default["serve_command"]

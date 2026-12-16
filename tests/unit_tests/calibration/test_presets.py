@@ -83,3 +83,9 @@ def test_resolved_preset_is_immutable():
     preset = resolve_preset(ModelInfo(model_type="llama"), "llama")
     with pytest.raises(TypeError):
         preset.engine_args["max_num_seqs"] = 1  # type: ignore[index]
+
+
+def test_mixtral_quantize_phase_keeps_the_kv_cache_in_bf16():
+    preset = resolve_preset(ModelInfo(model_type="mixtral"), "mixtral-8x7b-instruct-v0.1")
+    assert dict(preset.quantize_engine_args) == {"kv_cache_dtype": "auto"}
+    assert dict(resolve_preset(ModelInfo(model_type="llama"), "llama").quantize_engine_args) == {}

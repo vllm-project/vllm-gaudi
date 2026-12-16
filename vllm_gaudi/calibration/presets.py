@@ -72,7 +72,8 @@ MODEL_FAMILY_PRESETS: tuple[ModelFamilyPreset, ...] = (
         name_pattern=r"^mixtral",
         blocklist_names=("self_attn", "lm_head"),
         scale_format="CONST",
-        notes="Attention stays in BF16 to avoid an accuracy regression.",
+        quantize_engine_args=_frozen({"kv_cache_dtype": "auto"}),
+        notes="Attention stays in BF16 to avoid an accuracy regression, so the KV cache stays in BF16 as well.",
     ),
     ModelFamilyPreset(
         name="deepseek",
