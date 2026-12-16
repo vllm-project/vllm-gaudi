@@ -107,6 +107,13 @@ def _check_no_cla(config: PretrainedConfig) -> None:
                                   "supported on HPU.")
 
 
+def _check_scalar_num_experts(config: PretrainedConfig) -> None:
+    # Upstream only partly handled a per-layer num_experts list (the gate, experts and loader take one count), and
+    # no public HunYuan V1 checkpoint uses one.
+    if isinstance(getattr(config, "num_experts", None), list):
+        raise NotImplementedError("HunYuan V1 with a per-layer num_experts list is not supported on HPU.")
+
+
 def _per_layer(value, layer_id: int):
     # HunYuan configs give MoE sizes either per model or as a per-layer list.
     return value[layer_id] if isinstance(value, list) else value
@@ -302,7 +309,7 @@ class HunYuanSparseMoeBlock(nn.Module):
 
             self.shared_mlp = HunYuanMLP(
                 hidden_size=config.hidden_size,
-                intermediate_size=config.intermediate_size * num_shared_expert,
+                intermediate_size=_per_layer(config.intermediate_size, layer_id) * num_shared_expert,
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 reduce_results=False,
@@ -433,6 +440,7 @@ class HunYuanModel(nn.Module, EagleModelMixin):
         self.num_redundant_experts = eplb_config.num_redundant_experts
 
         _check_no_cla(config)
+        _check_scalar_num_experts(config)
         self.config = config
         self.quant_config = quant_config
 
@@ -561,6 +569,11 @@ class HunYuanModel(nn.Module, EagleModelMixin):
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
                 continue
+            if name.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj")):
+                # transformers keeps experts packed in memory and saves them per expert unless
+                # save_original_format=False; only the per-expert layout is loaded here.
+                raise ValueError(f"Packed expert tensor {name}: re-save the checkpoint with "
+                                 "save_original_format=True (per-expert tensors).")
             if "gate_proj_bias" in name:
                 name = name.replace("gate_proj_bias", "gate_proj.bias")
             if "up_proj_bias" in name:
