@@ -450,38 +450,6 @@ def _fsdpa_num_q_tiles(attn_bias: Optional[torch.Tensor]) -> int:
     return num_tiles
 
 
-# FusedSDPA returns NaN or wrong rows when the KV length is exactly a power of two >= 65536 and the query
-# is long (>= 4096), for GQA layouts with 8 query heads per KV head and >= 2 KV heads per card (seen with
-# 16/2, 32/4 and 64/8 q/kv heads, head dims 64, 128 and 256; e.g. Llama-3.1-70B at TP=4, Qwen3-VL-32B and
-# Qwen3.6-35B-A3B at TP=1). Chunked prefill hits it whenever a bucket's query + context_blocks * block_size
-# lands on 65536 or 131072. Moving the KV length off the power of
-# two by one fully masked block gives correct output (checked against an fp32 reference) at no
-# measurable cost, so pad instead of trying to match the exact head configurations.
-_FSDPA_POW2_KV_MIN = 65536
-_FSDPA_POW2_KV_PAD = 128
-
-
-def _fsdpa_pad_pow2_kv(key: torch.Tensor, value: torch.Tensor,
-                       attn_bias: Optional[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-    """Append one masked KV block when the KV length is a power of two >= _FSDPA_POW2_KV_MIN.
-
-    key/value are [bs, kv_heads, kv_len, head_dim] and attn_bias is [bs, 1, q_len, kv_len]. Only the
-    explicit-bias path is padded: the bias masks the new columns with -inf, so the output is unchanged
-    apart from avoiding the faulty kernel shape. Other shapes are returned untouched.
-    """
-    if attn_bias is None:
-        return key, value, attn_bias
-    kv_len = key.size(-2)
-    if kv_len < _FSDPA_POW2_KV_MIN or (kv_len & (kv_len - 1)) != 0:
-        return key, value, attn_bias
-    key_pad = key.new_zeros(key.shape[:-2] + (_FSDPA_POW2_KV_PAD, key.shape[-1]))
-    value_pad = value.new_zeros(value.shape[:-2] + (_FSDPA_POW2_KV_PAD, value.shape[-1]))
-    mask = attn_bias.new_full(attn_bias.shape[:-1] + (_FSDPA_POW2_KV_PAD, ), float("-inf"))
-    key = torch.cat([key, key_pad], dim=-2)
-    value = torch.cat([value, value_pad], dim=-2)
-    return key, value, torch.cat([attn_bias, mask], dim=-1)
-
-
 def _fsdpa_prompt_attention(query: torch.Tensor,
                             key: torch.Tensor,
                             value: torch.Tensor,
@@ -523,8 +491,6 @@ def _fsdpa_prompt_attention(query: torch.Tensor,
         if sinks is not None:
             args += [sinks]
         return fsdpa_op(*args)
-
-    key, value, attn_bias = _fsdpa_pad_pow2_kv(key, value, attn_bias)
 
     # The kernel overflows a signed-int32 *byte* offset while striding the bias plane, so the limit
     # tracks the bias element size regardless of softmax precision (fp32 softmax upcasts internally
