@@ -103,9 +103,7 @@ def register_model():
     import vllm_gaudi.models.kimi_k25  # noqa: F401
 
     from vllm_gaudi.models.qwen2_5_omni_thinker import HpuQwen2_5OmniThinkerForConditionalGeneration  # noqa: F401
+    # Upstream rewrites Qwen2.5-Omni checkpoints to their thinker architecture.
     ModelRegistry.register_model(
-        "Qwen2_5OmniModel", "vllm_gaudi.models.qwen2_5_omni_thinker:HpuQwen2_5OmniThinkerForConditionalGeneration")
-    ModelRegistry.register_model(
-        "Qwen2_5OmniForConditionalGeneration",
+        "Qwen2_5OmniThinkerForConditionalGeneration",
         "vllm_gaudi.models.qwen2_5_omni_thinker:HpuQwen2_5OmniThinkerForConditionalGeneration")
-

@@ -6,7 +6,8 @@ import torch.nn.functional as F
 from typing import Optional
 from vllm.config import VllmConfig
 from vllm.model_executor.models.qwen2_5_omni_thinker import (Qwen2_5OmniThinkerForConditionalGeneration)
-from vllm.model_executor.models.utils import maybe_prefix
+from vllm.model_executor.models.utils import StageMissingLayer, maybe_prefix
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from transformers.models.qwen2_5_omni.configuration_qwen2_5_omni import (Qwen2_5OmniAudioEncoderConfig)
 from vllm_gaudi.models.qwen2_5_vl import Qwen2_5_VisionTransformerStaticShape
 from vllm.model_executor.models.vision import get_vit_attn_backend
@@ -20,17 +21,22 @@ class HpuQwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniThinkerForConditi
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
-        thinker_config = vllm_config.model_config.hf_config.thinker_config
+        # Upstream now flattens the checkpoint config to the thinker config (_THINKER_MODEL_TYPES).
+        thinker_config = self.config
         quant_config = vllm_config.quant_config
 
-        self.audio_tower = Qwen2_5OmniAudioEncoderStaticShape(thinker_config.audio_config)
+        # Keep upstream's StageMissingLayer for towers this rank does not run (see qwen2_5_vl.py).
+        if not isinstance(self.audio_tower, StageMissingLayer):
+            self.audio_tower = Qwen2_5OmniAudioEncoderStaticShape(thinker_config.audio_config)
 
-        self.visual = Qwen2_5_VisionTransformerStaticShape(
-            vision_config=thinker_config.vision_config,
-            norm_eps=getattr(thinker_config.text_config, "rms_norm_eps", 1e-6),
-            quant_config=quant_config,
-            prefix=maybe_prefix(prefix, "visual"),
-        )
+        if not isinstance(self.visual, StageMissingLayer):
+            self.visual = Qwen2_5_VisionTransformerStaticShape(
+                vision_config=thinker_config.vision_config,
+                norm_eps=getattr(thinker_config.text_config, "rms_norm_eps", 1e-6),
+                quant_config=quant_config,
+                input_norm=build_mm_input_norm(vllm_config.model_config),
+                prefix=maybe_prefix(prefix, "visual"),
+            )
 
     def _process_image_input(self, image_input):
         if image_input["type"] == "image_embeds":
@@ -104,7 +110,9 @@ class HpuQwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniThinkerForConditi
         is_multimodal_aligned = torch.zeros_like(input_ids, dtype=torch.bool)
         is_multimodal_aligned[is_multimodal.long()] = True
 
-        return super().embed_input_ids(
+        # Skip upstream's audio-in-video path: it reads input_ids on the host and needs
+        # encoder-gather modality tags that the HPU runner does not set.
+        return super(Qwen2_5OmniThinkerForConditionalGeneration, self).embed_input_ids(
             input_ids,
             multimodal_embeddings=multimodal_embeddings,
             is_multimodal=is_multimodal_aligned,
