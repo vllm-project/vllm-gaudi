@@ -38,12 +38,12 @@ Legacy `VLLM_PROMPT_SEQ_BUCKET_*` aliases are still accepted for prompt query tu
 
 For very long prompts processed with chunked prefill, consider `VLLM_BUCKETING_STRATEGY=pad` instead of the default `exp`. Each prefill chunk attends to the context processed so far, and that context length is rounded up to a bucket. `exp` spaces context buckets exponentially, so near the maximum context they are far apart: at `--max-model-len 131072` the two largest context buckets are 484 and 960 blocks, so every chunk with more than 484 blocks of context runs at 960 blocks. `pad` spaces context buckets at most `max_num_batched_tokens / block_size` blocks apart (64 blocks with the settings below), so the padded work stays close to the real context.
 
-Measured on Intel® Gaudi® 3 with `--block-size 128`, `--max-num-seqs 1`, prefix caching off, and full warm-up at startup. A prompt of about 124K tokens was sent several times to each server, and the table reports the median request latency (the prompt plus up to 32 output tokens) after the first request:
+Measured on Intel® Gaudi® 3 with `--block-size 128`, `--max-num-seqs 1`, prefix caching off, and full warm-up at startup. A prompt of about 124K tokens was sent several times to each server. Request latency is the median after the first request, for the prompt plus up to 32 output tokens:
 
-| Model | TP | `--max-model-len` / `--max-num-batched-tokens` | `exp` latency | `pad` latency | `exp` warm-up (buckets) | `pad` warm-up (buckets) |
-|-------|----|-----------------------------------------------|---------------|---------------|-------------------------|-------------------------|
-| `meta-llama/Meta-Llama-3.1-8B-Instruct` | 1 | 131072 / 8192 | 58.8 s | 44.0 s (-25%) | 173 s (144) | 544 s (495) |
-| `meta-llama/Meta-Llama-3.1-70B-Instruct` | 4 | 130944 / 8064 | 76.9 s | 59.0 s (-23%) | 189 s (144) | 544 s (465) |
+| Model | TP | `--max-model-len` / `--max-num-batched-tokens` | `pad` request latency vs. `exp` | `pad` warm-up time vs. `exp` | Prompt buckets, `exp` / `pad` |
+|-------|----|-----------------------------------------------|----------------------------------|------------------------------|-------------------------------|
+| `meta-llama/Meta-Llama-3.1-8B-Instruct` | 1 | 131072 / 8192 | 25% lower | 3.1x longer | 144 / 495 |
+| `meta-llama/Meta-Llama-3.1-70B-Instruct` | 4 | 130944 / 8064 | 23% lower | 2.9x longer | 144 / 465 |
 
 Every response was correct for both strategies. The 70B run used `--gpu-memory-utilization 0.5`. Its `--max-model-len` and `--max-num-batched-tokens` are one block below the usual values so that no prefill bucket has a total KV length of exactly 65536 or 131072 tokens: for GQA models with two or more KV heads per card, FusedSDPA can return incorrect results at those lengths.
 
