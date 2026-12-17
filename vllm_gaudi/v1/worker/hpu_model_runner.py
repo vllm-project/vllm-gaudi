@@ -7484,6 +7484,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     # decode_num_tokens tokens each request takes that share.
                     decode_seq_lengths = self._generate_seq_lengths(decode_bs, decode_num_blocks // decode_num_tokens,
                                                                     decode_block_size)
+                if (self.interleaved_sliding_window and self._get_model_type() == "gemma4" and decode_num_tokens == 1
+                        and self.sliding_window >= decode_block_size):
+                    # The exact decode window spans one block more than sliding_window // block_size at every
+                    # position except a block's last offset, where _generate_seq_lengths puts each dummy
+                    # decode. Decode one token earlier (same block count) so warmup builds the wider windows.
+                    decode_seq_lengths = [max(1, s - 1) for s in decode_seq_lengths]
                 block_id = 0
 
             # A step schedules at most max_num_tokens tokens. If drafts for every
