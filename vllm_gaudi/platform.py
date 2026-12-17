@@ -38,6 +38,25 @@ else:
 
 logger = init_logger()
 
+HPU_SCHEDULER_CLS = "vllm_gaudi.v1.core.sched.hpu_scheduler.HPUScheduler"
+
+
+def _is_hpu_scheduler(scheduler_cls: object) -> bool:
+    """Whether a scheduler_cls setting, a class or its qualname, is HPUScheduler or a subclass."""
+    if scheduler_cls == HPU_SCHEDULER_CLS:
+        return True
+    if isinstance(scheduler_cls, str):
+        from vllm.utils.import_utils import resolve_obj_by_qualname
+        try:
+            scheduler_cls = resolve_obj_by_qualname(scheduler_cls)
+        except (ImportError, AttributeError, ValueError):
+            # A name that does not resolve cannot be HPUScheduler.
+            return False
+    if isinstance(scheduler_cls, type):
+        from vllm_gaudi.v1.core.sched.hpu_scheduler import HPUScheduler
+        return issubclass(scheduler_cls, HPUScheduler)
+    return False
+
 
 # Monkey-patch torch.accelerator.get_memory_info for HPU compatibility.
 # torch.accelerator.get_memory_info() is not implemented for HPU and raises
@@ -381,18 +400,21 @@ class HpuPlatform(Platform):
 
     @classmethod
     def _maybe_use_hpu_scheduler(cls, vllm_config: VllmConfig) -> None:
-        """Keep HPUAsyncScheduler's prefill chunks for synchronous speculative decoding on hybrids.
+        """Use HPUScheduler for synchronous speculative decoding on hybrids with prefix caching, or with PP.
 
         With prefix caching, upstream's synchronous scheduler ends the prefill
         chunks of a hybrid model on KV cache block boundaries. HPUScheduler
         splits them as HPUAsyncScheduler does, on the mamba chunk grid that the
-        HPU prefill path and its buckets expect.
+        HPU prefill path and its buckets expect. With pipeline parallelism it
+        holds each step's drafts until the step's output is processed.
         """
         scheduler_config = vllm_config.scheduler_config
+        hybrid_with_prefix_caching = (vllm_config.cache_config.enable_prefix_caching
+                                      and getattr(vllm_config.model_config, 'is_hybrid', False))
+        pipeline_parallel = getattr(getattr(vllm_config, "parallel_config", None), "pipeline_parallel_size", 1) > 1
         if (vllm_config.speculative_config is not None and not scheduler_config.async_scheduling
-                and scheduler_config.scheduler_cls is None and vllm_config.cache_config.enable_prefix_caching
-                and getattr(vllm_config.model_config, 'is_hybrid', False)):
-            scheduler_config.scheduler_cls = "vllm_gaudi.v1.core.sched.hpu_scheduler.HPUScheduler"
+                and scheduler_config.scheduler_cls is None and (hybrid_with_prefix_caching or pipeline_parallel)):
+            scheduler_config.scheduler_cls = HPU_SCHEDULER_CLS
 
     @classmethod
     def _async_spec_decode_enabled(cls, vllm_config: VllmConfig) -> bool:
@@ -443,16 +465,26 @@ class HpuPlatform(Platform):
         # The HPU runner passes intermediate tensors between pipeline stages on the generation and pooling paths.
         # The pooling path binds no KV connector metadata, so an earlier stage would wait for a save it was never
         # told about: pooling is refused with a KV connector. --kv-offloading-size creates one only after this
-        # hook runs, so it is checked as well. The speculative decoding drafters are not wired for pipeline
-        # parallelism (with ngram drafts the first stage is not sent the sampled tokens it needs). Ernie 4.5 VL MoE
+        # hook runs, so it is checked as well. Of the speculative decoding methods only ngram, whose drafter runs on
+        # the last stage and needs no model layers, is wired for pipeline parallelism, and only with HPUScheduler,
+        # which holds a step's drafts until its output is processed (see HPUScheduler). It is refused on models
+        # with recurrent layers: the earlier stages do not learn how many drafts the last stage accepted, so their
+        # recurrent state would resume from the wrong token. Ernie 4.5 VL MoE
         # builds its visual token mask in embed_input_ids, which only the first stage runs, so later stages would
         # route image tokens to the text experts. Sequence-parallel MoE is refused for every model: no model has
         # been validated with it and pipeline parallelism on HPU.
         if getattr(parallel_config, "pipeline_parallel_size", 1) > 1:
             if getattr(parallel_config, "use_sequence_parallel_moe", False):
                 unsupported.append("sequence-parallel MoE with pipeline parallelism")
-            if spec is not None:
+            if spec is not None and getattr(spec, "method", None) != "ngram":
                 unsupported.append("speculative decoding with pipeline parallelism")
+            elif spec is not None and (getattr(model_config, "is_hybrid", False)
+                                       or getattr(model_config, "is_attention_free", False)):
+                unsupported.append(
+                    "ngram speculative decoding with pipeline parallelism on models with recurrent layers")
+            elif spec is not None and not _is_hpu_scheduler(getattr(vllm_config.scheduler_config, "scheduler_cls",
+                                                                    None)):
+                unsupported.append("ngram speculative decoding with pipeline parallelism and a custom scheduler")
             kv_connector = getattr(getattr(vllm_config, "kv_transfer_config", None), "kv_connector", None)
             kv_offloading_size = getattr(getattr(vllm_config, "cache_config", None), "kv_offloading_size", None)
             if getattr(model_config, "runner_type", None) == "pooling" and (kv_connector is not None

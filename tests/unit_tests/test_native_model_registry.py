@@ -54,6 +54,7 @@ _ADAPTED_ARCHS = (
     "LlamaModel",
     "Qwen2Model",
     "Qwen2MoeForCausalLM",
+    "SeedOssForCausalLM",
     "Starcoder2ForCausalLM",
 )
 

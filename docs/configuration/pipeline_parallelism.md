@@ -15,5 +15,6 @@ Currently, pipeline parallelism on the lazy mode requires the `PT_HPUGRAPH_DISAB
 Limitations:
 
 - Async scheduling is not supported with pipeline parallelism. vLLM enables it by default, so on HPU it is turned off when `pipeline_parallel_size` is greater than 1.
-- Speculative decoding, pooling models and multimodal models are not supported with pipeline parallelism: the HPU plugin rejects them at startup when `pipeline_parallel_size` is greater than 1.
+- Speculative decoding supports only the `ngram` method with pipeline parallelism, with the default scheduler or a subclass of `HPUScheduler`, on models without recurrent layers. Hybrid and state-space models, such as Granite 4.0-H, are refused with it. The HPU plugin rejects the other methods (EAGLE, EAGLE3, MTP and draft models) at startup when `pipeline_parallel_size` is greater than 1, as well as Ernie 4.5 VL MoE, sequence-parallel MoE and KV connectors with pooling models.
+- With `ngram` and pipeline parallelism the stages do not overlap: without async scheduling, vLLM takes a batch's drafts before it schedules the next batch, and they are ready only once the batch has passed the last stage.
 - vLLM rejects pipeline parallelism with the `external_launcher` distributed executor backend on every platform. Use the default `mp` or `ray` backend instead.
