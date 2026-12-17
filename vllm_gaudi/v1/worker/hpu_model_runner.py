@@ -1679,7 +1679,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if self.supports_mm_inputs:
             self.is_mm_embed = self._make_buffer(self.max_num_tokens, dtype=torch.bool)
             self.model_config_copy = copy.deepcopy(self.model_config)
-        self.is_multimodal_raw_input_supported = (model_config.is_multimodal_raw_input_only_model)
+        # Upstream PR #74297 dropped ModelConfig.is_multimodal_raw_input_only_model; read the registry info it wrapped.
+        self.is_multimodal_raw_input_supported = model_config._model_info.supports_multimodal_raw_input_only
 
         if self.model_config.is_encoder_decoder:
             # Maximum length of the encoder input, only for encoder-decoder
