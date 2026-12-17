@@ -275,9 +275,11 @@ The variables that the tool added or changed are recorded per phase in the manif
     "blocklist": {"types": [], "names": []},
     "quantize_weight": false,
     "dump_stats_path": "<output_dir>/<model_name>/<device>/inc_output",
-    "calibration_sample_interval": 1
+    "calibration_sample_interval": 100
 }
 ```
+
+`calibration_sample_interval` is the number of model forwards between two dumps of the measurement files. INC also dumps them when the engine shuts down. This is the one value that differs from the deprecated script, which used `1`. A dump copies the state of every observer to the host and rewrites the files, so a dump after every forward takes most of the MEASURE phase for a model with thousands of observed modules, such as Granite 4.0 H Small. To use another interval, pass an edited config with `--measure-config`.
 
 The matching quant config:
 

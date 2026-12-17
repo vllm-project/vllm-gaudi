@@ -46,7 +46,8 @@ def test_measure_config_matches_legacy(model_type):
         },
         "quantize_weight": False,
         "dump_stats_path": DUMP,
-        "calibration_sample_interval": 1,
+        # The one deliberate difference: the legacy script dumped the measurements after every forward.
+        "calibration_sample_interval": 100,
     }
     assert json.dumps(measure) == json.dumps(expected)
 
