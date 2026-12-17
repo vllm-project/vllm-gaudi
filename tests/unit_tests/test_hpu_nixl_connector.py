@@ -153,7 +153,11 @@ def make_worker(monkeypatch):
         config.cache_config.kv_cache_layout = "LBHNC"
         config.kv_transfer_config.kv_buffer_device = buffer_device
         config.scheduler_config.disable_hybrid_kv_cache_manager = not hybrid
-        kv_cache_config = KVCacheConfig(num_blocks=NUM_BLOCKS, kv_cache_tensors=[], kv_cache_groups=groups)
+        # One pipeline stage: the whole model's groups are this worker's, as planning sets them.
+        kv_cache_config = KVCacheConfig(num_blocks=NUM_BLOCKS,
+                                        kv_cache_tensors=[],
+                                        kv_cache_groups=groups,
+                                        global_kv_cache_groups=tuple(groups))
         with set_current_vllm_config(config):
             worker = worker_cls(config, engine_id, kv_cache_config)
         worker.use_mla = use_mla
