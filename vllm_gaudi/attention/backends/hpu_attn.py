@@ -392,7 +392,12 @@ class HPUMLAImpl(MLACommonImpl[HPUAttentionMetadata], torch.nn.Module):
 
     # NOTE(Xinyu): Make the loaded weight contiguous to avoid the transpose
     # during each graph execution
-    def process_weights_after_loading(self, act_dtype: torch.dtype):
+    def process_weights_after_loading(self, act_dtype: torch.dtype | None = None):
+        # Called with no arguments by the loader's finalize pass (this impl is
+        # an nn.Module child of its layer); the MLAAttention hook calls it again
+        # with act_dtype, so do the work only on that call.
+        if act_dtype is None:
+            return
         super().process_weights_after_loading(act_dtype)
         # Upstream moved MLA weight packing off the attention impl onto the
         # MLAAttention module, so the base process_weights_after_loading is now
@@ -522,6 +527,14 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
                                                  f"num_heads: {num_heads}.")
 
         self.is_chunked_attention = False
+
+    def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
+        # This impl is an nn.Module child of its Attention layer, so the loader's
+        # finalize pass calls this hook with no arguments. The layer's own hook
+        # calls it again with act_dtype; do the work only on that call.
+        if act_dtype is None:
+            return
+        super().process_weights_after_loading(act_dtype)
 
     def _maybe_init_alibi_biases(
         self,

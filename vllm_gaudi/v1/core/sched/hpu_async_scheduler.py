@@ -56,7 +56,7 @@ class HPUAsyncScheduler(HPUScheduler, AsyncScheduler):
         except ValueError:
             return 0
 
-    def _reserve_prefill_lookahead(self, request: Request, num_computed_tokens: int, num_new_tokens: int) -> int:
+    def _clip_prefill_chunk_end(self, request: Request, num_computed_tokens: int, num_new_tokens: int) -> int:
         """HPU override: with ``VLLM_HPU_MIN_PREFILL_CHUNK`` set, defer a waiting
         request whose first chunk would be smaller than
         min(threshold, remaining tokens) while another prefill is in the step.
@@ -66,7 +66,7 @@ class HPUAsyncScheduler(HPUScheduler, AsyncScheduler):
         pass. Returning 0 makes the base scheduler requeue the request for the
         next step. Running requests and lone prefills are never deferred.
         """
-        num_new_tokens = super()._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
+        num_new_tokens = super()._clip_prefill_chunk_end(request, num_computed_tokens, num_new_tokens)
         min_chunk = self._min_prefill_chunk
         if min_chunk == 0 or num_new_tokens == 0:
             return num_new_tokens
