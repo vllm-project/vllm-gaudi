@@ -2,7 +2,7 @@
 import pytest
 
 from vllm_gaudi.calibration.detect import ModelInfo
-from vllm_gaudi.calibration.presets import VISION_TOWER_NAMES, resolve_preset, select_preset
+from vllm_gaudi.calibration.presets import MODEL_FAMILY_PRESETS, VISION_TOWER_NAMES, resolve_preset, select_preset
 
 
 @pytest.mark.parametrize(
@@ -85,7 +85,19 @@ def test_resolved_preset_is_immutable():
         preset.engine_args["max_num_seqs"] = 1  # type: ignore[index]
 
 
-def test_mixtral_quantize_phase_keeps_the_kv_cache_in_bf16():
-    preset = resolve_preset(ModelInfo(model_type="mixtral"), "mixtral-8x7b-instruct-v0.1")
+@pytest.mark.parametrize(("model_type", "name"), [
+    ("mixtral", "mixtral-8x7b-instruct-v0.1"),
+    ("granitemoehybrid", "granite-4.0-h-small"),
+])
+def test_presets_with_bf16_attention_keep_the_kv_cache_in_bf16(model_type, name):
+    # With attention blocklisted, inference on an FP8 KV cache fails with a dtype mismatch in index_copy_.
+    preset = resolve_preset(ModelInfo(model_type=model_type), name)
+    assert "self_attn" in preset.blocklist_names
     assert dict(preset.quantize_engine_args) == {"kv_cache_dtype": "auto"}
+
+
+def test_only_presets_with_bf16_attention_override_the_kv_cache_dtype():
+    for family in MODEL_FAMILY_PRESETS:
+        expected = {"kv_cache_dtype": "auto"} if "self_attn" in family.blocklist_names else {}
+        assert dict(family.quantize_engine_args) == expected, family.name
     assert dict(resolve_preset(ModelInfo(model_type="llama"), "llama").quantize_engine_args) == {}

@@ -18,6 +18,7 @@ from .measurement_data import PREFIX, SCALES_PREFIX, measure_nodes, scale_nodes,
 
 QWEN = ModelInfo(model_type="qwen2", architectures=("Qwen2ForCausalLM", ), has_chat_template=True, source="test")
 MIXTRAL = ModelInfo(model_type="mixtral", is_moe=True, num_experts=8, has_chat_template=True, source="test")
+GRANITE4 = ModelInfo(model_type="granitemoehybrid", has_chat_template=True, source="test")
 
 
 class FakeRunner:
@@ -449,12 +450,13 @@ def test_subprocess_runner_reports_child_failure(tmp_path):
     assert "Unknown phase" in log.read_text()
 
 
-def test_mixtral_quantizes_and_serves_with_a_bf16_kv_cache(tmp_path):
+@pytest.mark.parametrize("info", [MIXTRAL, GRANITE4], ids=["mixtral", "granite4"])
+def test_bf16_attention_quantizes_and_serves_with_a_bf16_kv_cache(tmp_path, info):
     # With attention kept in BF16, inference on an FP8 KV cache fails with a dtype mismatch in index_copy_.
-    manifest = run_calibration(args(tmp_path / "preset"), FakeRunner(MIXTRAL))
+    manifest = run_calibration(args(tmp_path / "preset"), FakeRunner(info))
     assert manifest["model_args"]["quantize"]["kv_cache_dtype"] == "auto"
     assert "--kv-cache-dtype auto" in manifest["serve_command"]
-    user = run_calibration(args(tmp_path / "user", engine_args={"kv_cache_dtype": "fp8_inc"}), FakeRunner(MIXTRAL))
+    user = run_calibration(args(tmp_path / "user", engine_args={"kv_cache_dtype": "fp8_inc"}), FakeRunner(info))
     assert user["model_args"]["quantize"]["kv_cache_dtype"] == "fp8_inc"
     assert "--kv-cache-dtype fp8_inc" in user["serve_command"]
     default = run_calibration(args(tmp_path / "default"), FakeRunner(QWEN))

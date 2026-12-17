@@ -94,7 +94,8 @@ MODEL_FAMILY_PRESETS: tuple[ModelFamilyPreset, ...] = (
             "max_model_len": 2048
         }),
         env=_frozen({"VLLM_CONTIGUOUS_PA": "false"}),
-        notes="Mamba and attention mixers stay in BF16.",
+        quantize_engine_args=_frozen({"kv_cache_dtype": "auto"}),
+        notes="Mamba and attention mixers stay in BF16, so the KV cache stays in BF16 as well.",
     ),
 )
 
