@@ -51,11 +51,6 @@ def register_model():
     from vllm_gaudi.models.dots_ocr import HpuDotsOCRForCausalLM  # noqa: F401
     ModelRegistry.register_model("DotsOCRForCausalLM", "vllm_gaudi.models.dots_ocr:HpuDotsOCRForCausalLM")
 
-    # SeedOssForCausalLM is intentionally not overridden: upstream vLLM (#59701)
-    # deleted vllm.model_executor.models.seed_oss and now serves it through the
-    # Transformers modeling backend. Our subclass added nothing on top of it.
-    # The platform refuses the Transformers backend at startup.
-
     from vllm_gaudi.models.qwen3_moe import HpuQwen3MoeForCausalLM  # noqa: F401
     ModelRegistry.register_model("Qwen3MoeForCausalLM", "vllm_gaudi.models.qwen3_moe:HpuQwen3MoeForCausalLM")
 
@@ -95,6 +90,8 @@ def register_model():
         ModelRegistry.register_model(arch, "vllm.model_executor.models.llama:LlamaForCausalLM")
     # Same for EXAONE 3 (vllm-project/vllm#66416), through Llama with its weight and config names mapped.
     ModelRegistry.register_model("ExaoneForCausalLM", "vllm_gaudi.models.exaone:ExaoneForCausalLM")
+    # Same for Seed-OSS (vllm-project/vllm#59701), through upstream's native Qwen3 model without q/k-norm.
+    ModelRegistry.register_model("SeedOssForCausalLM", "vllm_gaudi.models.seed_oss:HpuSeedOssForCausalLM")
 
     import vllm_gaudi.models.gptoss_mxfp4  # noqa: F401
     import vllm_gaudi.models.qwen3_next  # noqa: F401

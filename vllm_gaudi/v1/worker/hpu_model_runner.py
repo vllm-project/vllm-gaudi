@@ -188,8 +188,8 @@ class HPUEncoderOnlyAttentionSpec(AttentionSpec):
 
 
 def _is_encoder_only_group(group: KVCacheGroup) -> bool:
-    specs = group.distinct_specs
-    return bool(specs) and isinstance(specs[0], HPUEncoderOnlyAttentionSpec)
+    spec = next(iter(group.kv_cache_specs.values()), None)
+    return isinstance(spec, HPUEncoderOnlyAttentionSpec)
 
 
 def _is_full_attn_group(group: KVCacheGroup) -> bool:
@@ -1556,6 +1556,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # Async scheduling: for each running request skipped while its last id was a placeholder, that step's CPU
         # copy, its event and the request's row in it (None if it had none). Only the row is kept, not the map.
         self._pending_placeholder_repair: dict[str, tuple[torch.Tensor, torch.hpu.Event, Optional[int]]] = {}
+        # Pipeline parallelism, earlier stages: the drafts fed to each request in its last step. The scheduler sends
+        # only the ids after the accepted ones, so _update_states takes those from here.
+        self._pp_fed_drafts: dict[str, list[int]] = {}
         # Number of placeholders repaired by _repair_skipped_request_placeholder (read by tests).
         self.num_skipped_placeholder_repairs = 0
         self.use_aux_hidden_state_outputs = False
@@ -2737,6 +2740,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         for req_id in dropped_req_ids:
             req_state = self.requests.pop(req_id, None)
             self._pending_placeholder_repair.pop(req_id, None)
+            self._pp_fed_drafts.pop(req_id, None)
             # Speculative decoding's Mamba2 state slots: a resumed request computes its state again, from a
             # prefix cache hit if there is one (as upstream's cleanup_mamba_state_idx).
             self._mamba_num_accepted.pop(req_id, None)
@@ -2896,6 +2900,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 # because there's no direct communication between the first-
                 # stage worker and the last-stage worker.
                 new_token_ids = req_data.new_token_ids[i]
+                # The drafts the last stage accepted in the previous step are computed but not sent: they come first.
+                fed_drafts = self._pp_fed_drafts.pop(req_id, None)
+                if fed_drafts:
+                    num_accepted = min(num_computed_tokens - req_state.num_tokens, len(fed_drafts))
+                    if num_accepted > 0:
+                        req_state.output_token_ids.extend(fed_drafts[:num_accepted])
                 # Add the sampled token(s) from the previous step (if any).
                 # This doesn't include "unverified" tokens like spec tokens.
                 num_new_tokens = (num_computed_tokens + len(new_token_ids) - req_state.num_tokens)
@@ -3017,6 +3027,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self.input_batch.token_ids_cpu[req_index, start_index:end_index] = spec_token_ids
         # NOTE(woosuk): `num_tokens` here may include spec tokens.
         self.input_batch.num_tokens[req_index] = end_index
+        if not get_pp_group().is_last_rank:
+            self._pp_fed_drafts[req_id] = list(spec_token_ids)
 
     @staticmethod
     def _check_readded_request_inputs(req_id: str, req_state: CachedRequestState, num_computed_tokens: int) -> None:
@@ -3897,8 +3909,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if self.num_mamba_like_layers == 0 or len(self.kv_cache_config.kv_cache_groups) == 0:
             return 0
 
-        for gid, group in enumerate(self.kv_cache_config.kv_cache_groups):
-            if isinstance(group.distinct_specs[0], AttentionSpec):
+        # A pipeline stage can hold none of a group's layers; the whole model's groups keep the ids.
+        groups = self.kv_cache_config.global_kv_cache_groups or self.kv_cache_config.kv_cache_groups
+        for gid, group in enumerate(groups):
+            if isinstance(next(iter(group.kv_cache_specs.values())), AttentionSpec):
                 return gid
 
     def _extract_prefill_batch_contents(self, num_prefills, num_decodes, num_scheduled_tokens, warmup=False):
@@ -8493,7 +8507,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # hybrid and naive_mamba_cache_sharing paths).
         if self.num_mamba_like_layers > 0 and self._compact_gdn_enabled:
             self._num_gdn_groups = sum(1 for g in kv_cache_config.kv_cache_groups
-                                       if is_mamba_group(g) and g.distinct_specs[0].mamba_type in _GDN_MAMBA_TYPES)
+                                       if is_mamba_group(g) and g.kv_cache_specs
+                                       and next(iter(g.kv_cache_specs.values())).mamba_type in _GDN_MAMBA_TYPES)
         # Profiling may request more sequences than max_num_seqs
         # (e.g. VLLM_PROFILE_DECODE=16,64 with max_num_seqs=1).
         # Ensure GDN compact tensors and free-list are large enough.

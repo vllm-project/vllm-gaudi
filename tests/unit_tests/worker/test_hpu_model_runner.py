@@ -17,7 +17,7 @@ from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.core.kv_cache_planning import (DefaultKVCacheConfigBuilder, _estimate_max_model_len_from_groups,
-                                            get_global_kv_cache_groups, get_kv_cache_configs, get_kv_cache_groups)
+                                            get_global_kv_cache_groups, get_kv_cache_groups, plan_kv_cache)
 from vllm.v1.core.sched.output import (CachedRequestData, NewRequestData, SchedulerOutput)
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (AttentionSpec, KVCacheConfig, KVCacheGroup, KVCacheTensor, MambaSpec)
@@ -92,10 +92,10 @@ def get_vllm_config(enable_prefix_caching: bool = False) -> VllmConfig:
         cache_dtype="auto",
         enable_prefix_caching=enable_prefix_caching,
     )
-    # PR #51718: get_kv_cache_configs now calls get_resolved_kv_cache_layout(),
+    # PR #51718: KV cache planning now calls get_resolved_kv_cache_layout(),
     # which raises "KV cache layout has not been resolved yet" unless the layout
     # is pre-set (normally done once by the engine core). Resolve it here so the
-    # unit tests can call get_kv_cache_configs directly, mirroring upstream.
+    # unit tests can call plan_kv_cache directly, mirroring upstream.
     cache_config.kv_cache_layout = "LBNHC"
     parallel_config = ParallelConfig()
     vllm_config = VllmConfig(
@@ -1113,7 +1113,8 @@ def test_init_kv_cache_without_kv_sharing(default_vllm_config: None):
     num_expected_blocks = 40960  # 20GB / 256KB (page_size) / 2 (num layers)
     assert num_expected_blocks == available_memory // page_size // 2
     global_kv_cache_groups = get_global_kv_cache_groups(vllm_config, [layer_configs])
-    kv_cache_config = get_kv_cache_configs(vllm_config, [layer_configs], [available_memory], global_kv_cache_groups)[0]
+    _, worker_configs = plan_kv_cache(vllm_config, [layer_configs], [available_memory], global_kv_cache_groups)
+    kv_cache_config = worker_configs[0]
     assert kv_cache_config.num_blocks == num_expected_blocks
     # PR #51718 coalesces same-spec layers into ONE backing KVCacheTensor
     # (layers=[layer_0, layer_1]) whose size spans the full allocation.
@@ -1190,7 +1191,8 @@ def test_init_kv_cache_with_kv_sharing_valid(default_vllm_config: None):
     page_size = 128 * 8 * 64 * 2 * 2  # 128 for block_size, 2 for K+V, 2 for bfloat16
     num_expected_blocks = available_memory / page_size  # 20GB / 256KB
     global_kv_cache_groups = get_global_kv_cache_groups(vllm_config, [layer_configs])
-    kv_cache_config = get_kv_cache_configs(vllm_config, [layer_configs], [available_memory], global_kv_cache_groups)[0]
+    _, worker_configs = plan_kv_cache(vllm_config, [layer_configs], [available_memory], global_kv_cache_groups)
+    kv_cache_config = worker_configs[0]
     assert kv_cache_config.num_blocks == num_expected_blocks
     assert len(kv_cache_config.kv_cache_tensors) == 1
     # Each layer now has twice the available memory for KV cache

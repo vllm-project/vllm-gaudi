@@ -57,6 +57,7 @@ _run_pp2_generate_test() {
     echo "➡️ Testing pipeline parallel size 2..."
     VLLM_SKIP_WARMUP=true python -u "${VLLM_GAUDI_PREFIX}/tests/full_tests/pipeline_parallel.py" --chunked-prefill
     VLLM_SKIP_WARMUP=true python -u "${VLLM_GAUDI_PREFIX}/tests/full_tests/pipeline_parallel.py" --async-scheduling
+    VLLM_SKIP_WARMUP=true python -u "${VLLM_GAUDI_PREFIX}/tests/full_tests/pipeline_parallel.py" --ngram-tokens 3
     echo "✅ Test with pipeline parallel size 2 passed."
 }
 

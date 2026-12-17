@@ -36,6 +36,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     KVCacheGroup,
+    KVCacheStage,
 )
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
@@ -125,6 +126,10 @@ class MockOffloadingWorker(OffloadingWorker):
         self.flushed_jobs |= job_ids
         self.complete_jobs(job_ids)
 
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        self.flushed_jobs |= job_ids
+        self.complete_jobs(job_ids)
+
 
 class MockOffloadingSpec(OffloadingSpec):
 
@@ -208,21 +213,28 @@ class RequestRunner:
         )
 
         block_size = vllm_config.cache_config.block_size
+        kv_cache_groups = [
+            KVCacheGroup.from_layers({
+                "layer":
+                FullAttentionManager.layer_config(
+                    AttentionSpec(
+                        block_size=block_size,
+                        num_kv_heads=1,
+                        head_size=1,
+                        dtype=torch.float32,
+                    ))
+            })
+        ]
+        # The connector reads the planned pipeline stages: model this config as the only stage.
         kv_cache_config = KVCacheConfig(
             num_blocks=num_gpu_blocks,
             kv_cache_tensors=[],
-            kv_cache_groups=[
-                KVCacheGroup.from_layers({
-                    "layer":
-                    FullAttentionManager.layer_config(
-                        AttentionSpec(
-                            block_size=block_size,
-                            num_kv_heads=1,
-                            head_size=1,
-                            dtype=torch.float32,
-                        ))
-                })
-            ],
+            kv_cache_groups=kv_cache_groups,
+            global_kv_cache_groups=tuple(kv_cache_groups),
+            pipeline_stages=(KVCacheStage(
+                bytes_per_block=sum(group.page_size_bytes for group in kv_cache_groups),
+                layers=frozenset(name for group in kv_cache_groups for name in group.layer_names),
+            ), ),
         )
         vllm_config.cache_config.num_gpu_blocks = num_gpu_blocks
         self.num_kv_groups = len(kv_cache_config.kv_cache_groups)

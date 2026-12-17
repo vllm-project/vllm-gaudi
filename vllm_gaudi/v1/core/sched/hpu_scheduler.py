@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 from functools import cached_property
 
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.engine import EngineCoreOutputs
+from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.request import Request
 
 
@@ -10,8 +13,62 @@ class HPUScheduler(Scheduler):
 
     HPUAsyncScheduler derives from it for the splits. HpuPlatform selects it for
     speculative decoding with synchronous scheduling on a hybrid model with
-    prefix caching, so that prefill chunks keep the alignment of the async path.
+    prefix caching, so that prefill chunks keep the alignment of the async path,
+    and for speculative decoding with pipeline parallelism, which needs the
+    draft deferral below.
     """
+
+    # Default for a scheduler built without __init__ (upstream tests use object.__new__): no draft deferral.
+    _defer_drafts: bool = False
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        # With pipeline parallelism the engine takes a step's drafts right after scheduling the next batch, often
+        # before the step's output is processed. Given to the request then, the drafts make the next schedule() emit
+        # a step of drafts only, with no token ids for the earlier stages. Keep them until the output is in.
+        self._defer_drafts = (self.use_pp and not self.scheduler_config.async_scheduling
+                              and self.vllm_config.speculative_config is not None)
+        self._deferred_drafts: dict[str, list[int]] = {}
+
+    def update_draft_token_ids(self, draft_token_ids: DraftTokenIds) -> None:
+        if not self._defer_drafts:
+            super().update_draft_token_ids(draft_token_ids)
+            return
+        ready_ids: list[str] = []
+        ready_drafts: list[list[int]] = []
+        for req_id, drafts in zip(draft_token_ids.req_ids, draft_token_ids.draft_token_ids):
+            request = self.requests.get(req_id)
+            # Every token is computed, so the step that sampled the next one is still in flight.
+            if request is not None and request.num_computed_tokens >= request.num_tokens:
+                self._deferred_drafts[req_id] = drafts
+            else:
+                ready_ids.append(req_id)
+                ready_drafts.append(drafts)
+        if ready_ids:
+            super().update_draft_token_ids(DraftTokenIds(ready_ids, ready_drafts))
+
+    def update_from_output(self, scheduler_output: SchedulerOutput,
+                           model_runner_output: ModelRunnerOutput) -> dict[int, EngineCoreOutputs]:
+        outputs = super().update_from_output(scheduler_output, model_runner_output)
+        if self._defer_drafts and self._deferred_drafts:
+            ready_ids: list[str] = []
+            ready_drafts: list[list[int]] = []
+            for req_id in scheduler_output.num_scheduled_tokens:
+                if req_id not in self._deferred_drafts:
+                    continue
+                request = self.requests.get(req_id)
+                if request is None or request.is_finished():
+                    del self._deferred_drafts[req_id]
+                    continue
+                # With PP >= 3 an older prefill chunk of the request can finish first: wait for the sampled token.
+                if request.num_computed_tokens >= request.num_tokens:
+                    continue
+                ready_ids.append(req_id)
+                ready_drafts.append(self._deferred_drafts.pop(req_id))
+            if ready_ids:
+                # The base method skips prefill chunks.
+                super().update_draft_token_ids(DraftTokenIds(ready_ids, ready_drafts))
+        return outputs
 
     @cached_property
     def _num_mamba_like_layers(self) -> int:

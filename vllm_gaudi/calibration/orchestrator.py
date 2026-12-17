@@ -314,17 +314,10 @@ def _resolve_chat_template(args: CalibrationArgs, info: ModelInfo) -> None:
         args.fewshot_as_multiturn = False
 
 
-def _write_configs(args: CalibrationArgs, preset: ResolvedPreset, layout: OutputLayout) -> tuple[dict, dict]:
-    measure, quant = resolve_configs(preset,
-                                     layout,
-                                     args.quant_options,
-                                     measure_config=args.measure_config,
-                                     quant_config=args.quant_config,
-                                     base_dir=os.getcwd())
+def _write_configs(layout: OutputLayout, measure: dict, quant: dict) -> None:
     write_json_atomic(layout.measure_config, measure)
     write_json_atomic(layout.quant_config, quant)
     Path(measure["dump_stats_path"]).parent.mkdir(parents=True, exist_ok=True)
-    return measure, quant
 
 
 def _phase_config_path(args: CalibrationArgs, config: Mapping[str, Any], path: Path) -> str:
@@ -408,9 +401,16 @@ def run_calibration(args: CalibrationArgs, runner: PhaseRunner = subprocess_runn
         # The quant config is the serving config of that calibration; previewing other settings would change it.
         raise ValueError(f"{layout.model_dir} holds a finished calibration, which a dry run would change without "
                          "recalibrating; preview with print-config or a dry run into another output directory")
+    # Read the user configs first, so a run that rejects one leaves an earlier calibration as it was.
+    measure_cfg, quant_cfg = resolve_configs(preset,
+                                             layout,
+                                             args.quant_options,
+                                             measure_config=args.measure_config,
+                                             quant_config=args.quant_config,
+                                             base_dir=os.getcwd())
     # This run replaces the configs and outputs of an earlier one; its manifest must not outlive them.
     layout.manifest.unlink(missing_ok=True)
-    measure_cfg, quant_cfg = _write_configs(args, preset, layout)
+    _write_configs(layout, measure_cfg, quant_cfg)
     logger.info("Model %s: %s, preset %s, device %s", args.model, info.modality, preset.name, device)
 
     tasks = args.tasks or lmeval.default_tasks(info.modality)

@@ -195,6 +195,8 @@ class HPUMambaMixer2(MambaMixer2):
         self.head_dim = head_dim
         self.num_heads = num_heads
         self.n_groups = n_groups
+        # Read by the inherited get_kv_cache_spec(); HPU never pads n_groups.
+        self.model_n_groups = n_groups
 
         self.num_spec = get_current_vllm_config().num_speculative_tokens
 

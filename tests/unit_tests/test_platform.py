@@ -19,6 +19,7 @@ Covers:
 """
 import os
 import re
+import sys
 from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import patch
@@ -709,6 +710,76 @@ def test_features_without_pipeline_parallel_support_fail_at_startup(feature, ena
     if pipeline_parallel_size == 1:
         _run_check_and_update_config(vllm_config)
         return
+    with pytest.raises(ValueError, match=f"HPU does not support: {re.escape(feature)}\\."):
+        _run_check_and_update_config(vllm_config)
+
+
+def _ngram_spec():
+    return _spec_config(method="ngram", speculator_config=None, draft_model_config=None)
+
+
+@pytest.mark.parametrize("pipeline_parallel_size", [1, 2])
+def test_ngram_with_pipeline_parallelism_passes_startup_with_hpu_scheduler(pipeline_parallel_size):
+    """Ngram drafts need HPUScheduler's draft deferral with PP; without PP the upstream scheduler stays."""
+    from vllm_gaudi.platform import HPU_SCHEDULER_CLS
+
+    vllm_config = _engine_config(pipeline_parallel_size=pipeline_parallel_size, speculative_config=_ngram_spec())
+    _run_check_and_update_config(vllm_config)
+    expected = HPU_SCHEDULER_CLS if pipeline_parallel_size > 1 else None
+    assert vllm_config.scheduler_config.scheduler_cls == expected
+
+
+def test_ngram_with_pipeline_parallelism_and_a_custom_scheduler_fails_at_startup():
+    vllm_config = _engine_config(pipeline_parallel_size=2, speculative_config=_ngram_spec())
+    vllm_config.scheduler_config.scheduler_cls = "my.Scheduler"
+    feature = "ngram speculative decoding with pipeline parallelism and a custom scheduler"
+    with pytest.raises(ValueError, match=f"HPU does not support: {re.escape(feature)}\\."):
+        _run_check_and_update_config(vllm_config)
+
+
+def test_ngram_with_pipeline_parallelism_accepts_an_hpu_scheduler_subclass():
+    from vllm_gaudi.v1.core.sched.hpu_scheduler import HPUScheduler
+
+    class MyScheduler(HPUScheduler):
+        pass
+
+    vllm_config = _engine_config(pipeline_parallel_size=2, speculative_config=_ngram_spec())
+    vllm_config.scheduler_config.scheduler_cls = MyScheduler
+    _run_check_and_update_config(vllm_config)
+    assert vllm_config.scheduler_config.scheduler_cls is MyScheduler
+
+
+@pytest.mark.parametrize("subclass, refused", [(True, False), (False, True)])
+def test_ngram_with_pipeline_parallelism_resolves_a_scheduler_qualname(monkeypatch, subclass, refused):
+    """--scheduler-cls is a qualname: an HPUScheduler subclass named so passes, an upstream scheduler does not."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    from vllm_gaudi.v1.core.sched.hpu_scheduler import HPUScheduler
+
+    scheduler_cls = type("MyScheduler", (HPUScheduler if subclass else Scheduler, ), {})
+    # import_module returns what sys.modules holds.
+    monkeypatch.setitem(sys.modules, "my_schedulers", SimpleNamespace(MyScheduler=scheduler_cls))
+    vllm_config = _engine_config(pipeline_parallel_size=2, speculative_config=_ngram_spec())
+    vllm_config.scheduler_config.scheduler_cls = "my_schedulers.MyScheduler"
+    if not refused:
+        _run_check_and_update_config(vllm_config)
+        return
+    feature = "ngram speculative decoding with pipeline parallelism and a custom scheduler"
+    with pytest.raises(ValueError, match=f"HPU does not support: {re.escape(feature)}\\."):
+        _run_check_and_update_config(vllm_config)
+
+
+@pytest.mark.parametrize("flag", ["is_hybrid", "is_attention_free"])
+@pytest.mark.parametrize("pipeline_parallel_size", [1, 2])
+def test_ngram_with_pipeline_parallelism_fails_at_startup_on_models_with_recurrent_layers(flag, pipeline_parallel_size):
+    """Earlier stages do not learn the accepted drafts, so their recurrent state would resume from the wrong token."""
+    vllm_config = _engine_config(pipeline_parallel_size=pipeline_parallel_size, speculative_config=_ngram_spec())
+    setattr(vllm_config.model_config, flag, True)
+    vllm_config.cache_config.mamba_page_size_padded = None
+    if pipeline_parallel_size == 1:
+        _run_check_and_update_config(vllm_config)
+        return
+    feature = "ngram speculative decoding with pipeline parallelism on models with recurrent layers"
     with pytest.raises(ValueError, match=f"HPU does not support: {re.escape(feature)}\\."):
         _run_check_and_update_config(vllm_config)
 

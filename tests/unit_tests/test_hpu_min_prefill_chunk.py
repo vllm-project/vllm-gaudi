@@ -160,7 +160,7 @@ def test_only_prefills_still_running_count(min_chunk):
     req = _requests(PROMPT)[0]
     sched.add_request(req)
     # A prefill id that never reached self.running must not defer others.
-    assert sched._reserve_prefill_lookahead(req, 0, 10) == 10
+    assert sched._clip_prefill_chunk_end(req, 0, 10) == 10
 
 
 @pytest.mark.parametrize("value", ["abc", "4k", "1.5"])
