@@ -232,3 +232,20 @@ def test_defrag_override_respected_with_contiguous_pa():
 
     assert config.get('use_contiguous_pa') is True
     assert config.get('defrag') is False
+
+
+@pytest.mark.parametrize("model_type, expected", [("gemma4", False), ("qwen2", False), ("llama", True)])
+def test_fused_block_softmax_adjustment_by_model_type(monkeypatch, model_type, expected):
+    # Make the kernel available, so only the model type decides.
+    monkeypatch.setattr("vllm_gaudi.extension.features.block_softmax_adjustment", lambda: object())
+    feature_values, feature_flags = get_features()
+    config = Config(feature_values, feature_flags, build='1.24.0.100', hw='gaudi3', model_type=model_type)
+
+    assert config.get('fused_block_softmax_adjustment') is expected
+
+
+def test_fused_block_softmax_adjustment_override_respected_for_gemma4():
+    feature_values, feature_flags = get_features()
+    config = Config(feature_values, feature_flags, model_type='gemma4', VLLM_FUSED_BLOCK_SOFTMAX_ADJUSTMENT=True)
+
+    assert config.get('fused_block_softmax_adjustment') is True
