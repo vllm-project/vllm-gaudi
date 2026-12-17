@@ -207,6 +207,8 @@ class HPUBucketingManager():
             ctx_range = []
             if get_config().VLLM_BUCKETING_FROM_FILE:
                 buckets_from_file = self.read_from_file(is_prompt=False)
+                if min_decode_bs > 1:
+                    buckets_from_file = [(max(bs, min_decode_bs), q, ctx) for bs, q, ctx in buckets_from_file]
             else:
                 strategy = self.get_bucketing_strategy()
 
