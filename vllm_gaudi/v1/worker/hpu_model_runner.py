@@ -4351,12 +4351,14 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             if contents.sliding_blocks_by_group:
                 # Multiple sliding groups: each group's write slots come from
                 # its own window rows (same positions, own block ids).
+                # Transpose scheduler's [request][group] to [group][request]
+                # to match consumer hpu_attn:hpu_attn.py:632
+                # (window_slot_mapping_by_group[group]) and decode path.
                 window_token_slots_by_group = [[
-                    sliding_window_slot_ids(rows_g, positions, slot_block_size, chunk_end, pad_slot_id=-1)
-                    for rows_g in rows_per_group
-                ]
-                                               for positions, chunk_end, rows_per_group in zip(
-                                                   token_positions, chunk_ends, contents.sliding_blocks_by_group)]
+                    sliding_window_slot_ids(rows_per_group[g], positions, slot_block_size, chunk_end, pad_slot_id=-1)
+                    for positions, chunk_end, rows_per_group in zip(
+                        token_positions, chunk_ends, contents.sliding_blocks_by_group)
+                ] for g in range(len(contents.sliding_blocks_by_group[0]))]
         # num_context_blocks for block_table indexing uses attn_block_size
         # (matches kernel_block_size / InputBatch).
         num_context_blocks = [round_up(ctx_len, slot_block_size) // slot_block_size for ctx_len in context_lens]
@@ -4967,8 +4969,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 rows = [self._resolve_block(b) for b in sliding_block_tables_full[i]]
                 n_tok = min(num_tokens_per_req[i], num_tokens)
                 chunk_end = int(context_lens[i]) + n_tok
-                positions = list(range(int(context_lens[i]), chunk_end))
-                for j, slot in enumerate(sliding_window_slot_ids(rows, positions, decode_block_size, chunk_end)):
+                pos_list = list(range(int(context_lens[i]), chunk_end))
+                for j, slot in enumerate(sliding_window_slot_ids(rows, pos_list, decode_block_size, chunk_end)):
                     window_slot_mapping[i, j] = slot
         window_slot_mapping_by_group = None
         if sliding_block_rows_by_group:
@@ -4980,8 +4982,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     rows = [self._resolve_block(b) for b in tables_g[i]]
                     n_tok = min(num_tokens_per_req[i], num_tokens)
                     chunk_end = int(context_lens[i]) + n_tok
-                    positions = list(range(int(context_lens[i]), chunk_end))
-                    for j, slot in enumerate(sliding_window_slot_ids(rows, positions, decode_block_size, chunk_end)):
+                    pos_list = list(range(int(context_lens[i]), chunk_end))
+                    for j, slot in enumerate(sliding_window_slot_ids(rows, pos_list, decode_block_size, chunk_end)):
                         window_slot_mapping_by_group[g][i, j] = slot
 
         # Async scheduling with speculative decoding: the positions above count
@@ -5110,7 +5112,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         "sliding groups drifted apart: per-group window row counts must match "
                         f"({len(wbl_g)} vs {len(window_block_list)})")
                     window_block_lists_by_group.append(wbl_g)
-                window_block_list_by_group = torch.tensor(window_block_lists_by_group, dtype=torch.int32)
+                window_block_list_by_group = torch.stack(window_block_lists_by_group).to(dtype=torch.int32)
 
         if self.model_has_chunked_attention:
             chunk_size_in_blocks = (self.model.model.config.text_config.attention_chunk_size // decode_block_size)
