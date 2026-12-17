@@ -23,6 +23,10 @@ correct split (lowest request 0.891 against 0.844), so the score cannot tell the
 ``--min-prefix-match`` is the lowest allowed fraction of requests whose first ``--prefix-tokens`` tokens are the
 reference's. With 4 tokens correct splits score 0.83 (DeepSeek-V2-Lite TP=2 x PP=2) to 1.0 (Llama, Qwen2.5-VL), the
 zeros controls 0.0.
+
+``--ngram-tokens N`` gives the split run ngram speculative decoding with N drafts. The drafts the last stage accepts
+are never sent to the earlier stages, which must keep them from the step that fed them, so the run must also accept
+some drafts.
 """
 
 import argparse
@@ -81,6 +85,14 @@ def _engine_kwargs(args: argparse.Namespace, role: str) -> dict:
                       tensor_parallel_size=args.tensor_parallel_size)
         if args.chunked_prefill:
             kwargs.update(enable_chunked_prefill=True, max_num_batched_tokens=256)
+        if args.ngram_tokens:
+            kwargs.update(speculative_config={
+                "method": "ngram",
+                "num_speculative_tokens": args.ngram_tokens,
+                "prompt_lookup_max": 3,
+                "prompt_lookup_min": 1,
+            },
+                          disable_log_stats=False)
         if args.kv_offloading:
             kwargs.update(kv_transfer_config={
                 "kv_connector": "OffloadingConnector",
@@ -95,7 +107,9 @@ def _engine_kwargs(args: argparse.Namespace, role: str) -> dict:
 
 def _prompts(args: argparse.Namespace) -> list:
     # The long prompt fills whole KV cache blocks, the only ones the offloading connector stores and loads.
-    prompts: list = PROMPTS + [LONG_PROMPT] if args.chunked_prefill or args.kv_offloading else PROMPTS
+    # Its repeated phrases also give the ngram drafter matches.
+    with_long_prompt = args.chunked_prefill or args.kv_offloading or args.ngram_tokens
+    prompts: list = PROMPTS + [LONG_PROMPT] if with_long_prompt else PROMPTS
     if args.image:
         # Image prompts between text ones, so that batches mix the two.
         image_prompts = [{
@@ -131,6 +145,13 @@ def _run_role(args: argparse.Namespace) -> None:
         assert llm.reset_prefix_cache(), "the device prefix cache was not reset"
         outputs = llm.generate(_prompts(args), params)
         long_prompt_loaded = outputs[_prompts(args).index(LONG_PROMPT)].num_cached_tokens or 0
+    spec_tokens = None
+    if args.ngram_tokens and args.role == "pp":
+        metrics = {m.name: m for m in llm.get_metrics()}
+        spec_tokens = {
+            kind: int(getattr(metrics.get(f"vllm:spec_decode_num_{kind}_tokens"), "value", 0))
+            for kind in ("draft", "accepted")
+        }
     agree = _argmax_agreement(llm, args.score, _prompts(args)) if args.score else None
     result = {
         "pipeline_parallel_size": config.parallel_config.pipeline_parallel_size,
@@ -139,6 +160,7 @@ def _run_role(args: argparse.Namespace) -> None:
         "token_ids": [list(o.outputs[0].token_ids) for o in outputs],
         "argmax_agreement": agree,
         "long_prompt_loaded_tokens": long_prompt_loaded,
+        "spec_tokens": spec_tokens,
     }
     with open(args.out, "w") as f:
         json.dump(result, f)
@@ -209,6 +231,10 @@ def main() -> None:
     parser.add_argument("--kv-offloading",
                         action="store_true",
                         help="CPU offloading connector in the split run; the long prompt's KV cache is loaded back")
+    parser.add_argument("--ngram-tokens",
+                        type=int,
+                        default=0,
+                        help="ngram speculative decoding with this many drafts in the split run")
     parser.add_argument("--max-tokens", type=int, default=64)
     parser.add_argument("--min-agree", type=float, default=0.9, help="minimum argmax-token fraction per request")
     parser.add_argument("--prefix-tokens", type=int, default=4, help="first tokens compared with the reference")
@@ -251,6 +277,9 @@ def main() -> None:
     if args.kv_offloading:
         print(f"long prompt tokens loaded from the CPU: {pp['long_prompt_loaded_tokens']}")
         assert pp["long_prompt_loaded_tokens"] > 0, "the long prompt's KV cache was not loaded back from the CPU"
+    if args.ngram_tokens:
+        print(f"ngram drafts: {pp['spec_tokens']}")
+        assert pp["spec_tokens"]["accepted"] > 0, f"no ngram draft was accepted ({pp['spec_tokens']})"
     assert prefix >= args.min_prefix_match, (f"first {n} tokens differ from the reference ({prefix:.3f} of the "
                                              f"requests agree < {args.min_prefix_match})")
 
