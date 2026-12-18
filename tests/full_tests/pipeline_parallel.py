@@ -27,6 +27,9 @@ zeros controls 0.0.
 ``--ngram-tokens N`` gives the split run ngram speculative decoding with N drafts. The drafts the last stage accepts
 are never sent to the earlier stages, which must keep them from the step that fed them, so the run must also accept
 some drafts.
+
+``--prefix-caching`` and ``--engine-args`` apply to both runs; hybrid models such as Granite 4.0-H take ngram with
+pipeline parallelism only with ``--prefix-caching off``.
 """
 
 import argparse
@@ -76,6 +79,9 @@ def _engine_kwargs(args: argparse.Namespace, role: str) -> dict:
         async_scheduling=args.async_scheduling,
         seed=0,
     )
+    if args.prefix_caching:
+        kwargs.update(enable_prefix_caching=args.prefix_caching == "on")
+    kwargs.update(json.loads(args.engine_args))
     if args.image:
         kwargs.update(limit_mm_per_prompt={"image": 1})
     if args.pooling:
@@ -235,6 +241,8 @@ def main() -> None:
                         type=int,
                         default=0,
                         help="ngram speculative decoding with this many drafts in the split run")
+    parser.add_argument("--prefix-caching", choices=["on", "off"], help="set prefix caching (default: the engine's)")
+    parser.add_argument("--engine-args", default="{}", help="JSON dict of further engine arguments for both runs")
     parser.add_argument("--max-tokens", type=int, default=64)
     parser.add_argument("--min-agree", type=float, default=0.9, help="minimum argmax-token fraction per request")
     parser.add_argument("--prefix-tokens", type=int, default=4, help="first tokens compared with the reference")

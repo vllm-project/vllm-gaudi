@@ -695,6 +695,58 @@ def test_update_states_readded_request_gets_its_drafts_in_a_reused_row(model_run
     assert batch.num_tokens[row] == 6
 
 
+def _cached_step(req_id: str, new_token_ids: list[int], num_computed: int, num_output: int,
+                 drafts: list[int]) -> SchedulerOutput:
+    cached = CachedRequestData(req_ids=[req_id],
+                               new_token_ids=[new_token_ids],
+                               new_block_ids=[None],
+                               num_computed_tokens=[num_computed],
+                               num_output_tokens=[num_output])
+    return _empty_step(scheduled_cached_reqs=cached,
+                       num_scheduled_tokens={req_id: 1 + len(drafts)},
+                       total_num_scheduled_tokens=1 + len(drafts),
+                       scheduled_spec_decode_tokens={req_id: drafts} if drafts else {})
+
+
+def test_update_states_earlier_pp_stage_learns_mamba_accepted_drafts(model_runner, dist_init, monkeypatch):
+    """An earlier pipeline stage does not sample: it learns how many drafts the last stage accepted from the
+    request's num_computed_tokens when it is scheduled again, after a step of another batch, and the next decode of
+    its Mamba2 layers resumes from that slot, as on the last stage."""
+    from vllm_gaudi.v1.worker import hpu_model_runner
+
+    monkeypatch.setattr(hpu_model_runner, "get_pp_group", lambda: SimpleNamespace(is_last_rank=False))
+    runner = model_runner
+    runner.use_async_scheduling = False
+    runner._mamba_spec_decode = True
+    # What sample_tokens does on this stage after the forward.
+    record = runner._pp_record_mamba_spec_step
+
+    step = _new_request_step("req_0", [1, 2, 3], SamplingParams())
+    runner._update_states(step)
+    record(step, 0, 1)
+    assert runner._mamba_num_accepted == {"req_0": 1}
+    # The last stage sampled 9; the step verifies drafts 5 and 6 after it.
+    step = _cached_step("req_0", [9], num_computed=3, num_output=1, drafts=[5, 6])
+    runner._update_states(step)
+    record(step, 1, 1)
+    # Another batch runs while the step's output is processed: the request is left out and evicted.
+    step = _new_request_step("req_1", [1, 2, 3], SamplingParams())
+    runner._update_states(step)
+    record(step, 0, 1)
+    assert not _is_req_scheduled(runner, "req_0")
+    assert runner._mamba_num_accepted["req_0"] == 1
+
+    # The last stage accepted 5 and sampled 7 after it: 2 valid tokens.
+    runner._update_states(_cached_step("req_0", [7], num_computed=5, num_output=3, drafts=[]))
+    assert runner.requests["req_0"].output_token_ids == [9, 5, 7]
+    assert runner._mamba_num_accepted["req_0"] == 2
+    assert "req_0" not in runner._pp_mamba_pending
+
+    record(_cached_step("req_0", [7], num_computed=5, num_output=3, drafts=[]), 1, 1)
+    runner._update_states(_empty_step(finished_req_ids={"req_0"}))
+    assert "req_0" not in runner._pp_mamba_pending and "req_0" not in runner._mamba_num_accepted
+
+
 def test_new_request_padded_with_placeholder_drafts_samples_its_last_token(model_runner, dist_init):
     """The scheduler pads a new request with one token left to compute (prompt cached up to its last token, resumed
     request) to 1 + K tokens with -1 drafts. It samples after its last real token, not after the placeholders."""
