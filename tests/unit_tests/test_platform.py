@@ -770,12 +770,12 @@ def test_ngram_with_pipeline_parallelism_resolves_a_scheduler_qualname(monkeypat
 
 
 @pytest.mark.parametrize("flag, model_type", [("is_hybrid", "qwen3_next"), ("is_hybrid", "qwen3_5_moe"),
-                                              ("is_attention_free", "mamba2")])
+                                              ("is_hybrid", "nemotron_h"), ("is_attention_free", "mamba2")])
 @pytest.mark.parametrize("pipeline_parallel_size", [1, 2])
 def test_ngram_with_pipeline_parallelism_fails_at_startup_on_models_with_recurrent_layers(
         flag, model_type, pipeline_parallel_size):
-    """Earlier stages learn the accepted drafts only for Mamba2 hybrids: other recurrent state would resume from the
-    wrong token."""
+    """Earlier stages learn the accepted drafts only for Mamba2 layers: other recurrent state would resume from the
+    wrong token. Only Granite 4.0-H is validated, so other Mamba2 hybrids (Nemotron-H) are refused too."""
     vllm_config = _engine_config(pipeline_parallel_size=pipeline_parallel_size, speculative_config=_ngram_spec())
     setattr(vllm_config.model_config, flag, True)
     vllm_config.model_config.hf_config.model_type = model_type
@@ -783,7 +783,8 @@ def test_ngram_with_pipeline_parallelism_fails_at_startup_on_models_with_recurre
     if pipeline_parallel_size == 1:
         _run_check_and_update_config(vllm_config)
         return
-    feature = "ngram speculative decoding with pipeline parallelism on models with recurrent layers other than Mamba2"
+    feature = ("ngram speculative decoding with pipeline parallelism on hybrid and attention-free models other than "
+               "Granite 4.0-H")
     with pytest.raises(ValueError, match=f"HPU does not support: {re.escape(feature)}"):
         _run_check_and_update_config(vllm_config)
 
@@ -816,7 +817,7 @@ def test_ngram_with_pipeline_parallelism_and_prefix_caching_fails_at_startup_on_
     if pipeline_parallel_size == 1:
         _run_check_and_update_config(vllm_config)
         return
-    feature = ("ngram speculative decoding with pipeline parallelism and prefix caching on Mamba2 hybrids "
+    feature = ("ngram speculative decoding with pipeline parallelism and prefix caching on Granite 4.0-H "
                "(pass --no-enable-prefix-caching)")
     with pytest.raises(ValueError, match=f"HPU does not support: {re.escape(feature)}\\."):
         _run_check_and_update_config(vllm_config)

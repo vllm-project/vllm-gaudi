@@ -470,7 +470,7 @@ class HpuPlatform(Platform):
         # hook runs, so it is checked as well. Of the speculative decoding methods only ngram, whose drafter runs on
         # the last stage and needs no model layers, is wired for pipeline parallelism, and only with HPUScheduler,
         # which holds a step's drafts until its output is processed (see HPUScheduler). Of the models with recurrent
-        # layers only Mamba2 hybrids (Granite 4.0-H) take it, without prefix caching: their earlier stages learn how
+        # layers only Granite 4.0-H (all Mamba2) takes it, without prefix caching: its earlier stages learn how
         # many drafts the last stage accepted when the request is next scheduled, too late for the block boundary
         # states that prefix caching shares. On other recurrent layers the earlier stages' state would resume from
         # the wrong token. check_and_update_config runs this after contiguous PA turned prefix caching off. Ernie
@@ -487,12 +487,12 @@ class HpuPlatform(Platform):
                 unsupported.append("speculative decoding with pipeline parallelism")
             elif spec is not None and (is_hybrid or getattr(model_config, "is_attention_free", False)) \
                     and not mamba2_hybrid:
-                unsupported.append("ngram speculative decoding with pipeline parallelism on models with recurrent "
-                                   "layers other than Mamba2 (Granite 4.0-H)")
+                unsupported.append("ngram speculative decoding with pipeline parallelism on hybrid and attention-free "
+                                   "models other than Granite 4.0-H")
             elif spec is not None and mamba2_hybrid and getattr(vllm_config.cache_config, "enable_prefix_caching",
                                                                 False):
-                unsupported.append("ngram speculative decoding with pipeline parallelism and prefix caching on Mamba2 "
-                                   "hybrids (pass --no-enable-prefix-caching)")
+                unsupported.append("ngram speculative decoding with pipeline parallelism and prefix caching on "
+                                   "Granite 4.0-H (pass --no-enable-prefix-caching)")
             elif spec is not None and not _is_hpu_scheduler(getattr(vllm_config.scheduler_config, "scheduler_cls",
                                                                     None)):
                 unsupported.append("ngram speculative decoding with pipeline parallelism and a custom scheduler")
