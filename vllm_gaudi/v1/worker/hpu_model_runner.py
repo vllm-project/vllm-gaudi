@@ -2010,10 +2010,6 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
     def _encoder_output_width(self) -> int:
         """Width of one encoder output row, as the encoder cache holds it."""
         model = self.get_model()
-        # Without regional compilation the adapter is wrapped by torch.compile, which get_model() returns as is.
-        model = getattr(model, "_orig_mod", model)
-        if isinstance(model, HpuModelAdapter):
-            model = model.model
         # Deepstack towers (Qwen3-VL and similar) return their multiscale features next to the main embedding.
         width = getattr(model, "visual_dim", 0) + getattr(model, "multiscale_dim", 0)
         return width or self.model_config.get_inputs_embeds_size()
@@ -3467,10 +3463,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         return get_pp_group().is_last_rank
 
     def get_model(self) -> torch.nn.Module:
-        if isinstance(self.model, HpuModelAdapter):
-            return self.model.model
         assert self.model is not None
-        return self.model
+        # Without regional compilation self.model is torch.compile(HpuModelAdapter).
+        model = getattr(self.model, "_orig_mod", self.model)
+        if isinstance(model, HpuModelAdapter):
+            return model.model
+        return model
 
     def is_decoder_only(self, req_id) -> bool:
         return bool(req_id in self.input_batch.req_type and \
