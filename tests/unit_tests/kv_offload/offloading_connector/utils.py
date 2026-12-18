@@ -157,7 +157,7 @@ class MockOffloadingSpec(OffloadingSpec):
 
         connector_worker.resolve_device_pointers = _tracking_resolve
 
-    def get_manager(self) -> OffloadingManager:
+    def get_manager(self, offloading_parent) -> OffloadingManager:
         return self.manager
 
     def get_worker(self, _: CanonicalKVCaches) -> OffloadingWorker:
