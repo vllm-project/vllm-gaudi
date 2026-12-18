@@ -336,14 +336,16 @@ def serve_command(args: CalibrationArgs,
                   serve_world: int,
                   *,
                   quantization: str | None = "inc",
-                  expert_parallel: bool = False) -> str:
+                  expert_parallel: bool = False,
+                  kv_cache_dtype: str = lmeval.QUANTIZE_KV_CACHE_DTYPE) -> str:
     """Returns the command that serves the calibrated model.
 
     The measurement files of an expert parallel run hold the experts of each rank, so the
     model must be served with expert parallelism as well, unless it was unified to one card.
     The model loading arguments are kept so the same artifacts are served; ``hf_token`` is not
     printed. A world size larger than one node is served on Ray, which vLLM does not select by
-    itself on HPU.
+    itself on HPU. The KV cache dtype is the one the quantize phase uses, so the command serves
+    the configuration that phase checked.
     """
     parts = [f"QUANT_CONFIG={shlex.quote(str(layout.quant_config))}", "vllm", "serve", shlex.quote(args.model)]
     for key in MODEL_LOADING_ARGS:
@@ -353,7 +355,7 @@ def serve_command(args: CalibrationArgs,
         parts += [f"--{key.replace('_', '-')}", shlex.quote(value if isinstance(value, str) else json.dumps(value))]
     if quantization is not None:
         parts += ["--quantization", quantization]
-    parts += ["--kv-cache-dtype", "fp8_inc", "--tensor-parallel-size", str(serve_world)]
+    parts += ["--kv-cache-dtype", shlex.quote(kv_cache_dtype), "--tensor-parallel-size", str(serve_world)]
     if args.expand_to_ep is not None or (expert_parallel and serve_world > 1):
         parts.append("--enable-expert-parallel")
     if serve_world > CARDS_PER_NODE:
@@ -506,11 +508,13 @@ def run_calibration(args: CalibrationArgs, runner: PhaseRunner = subprocess_runn
         manifest_fields["expand"] = {"world": args.expand_to_ep, "files": [p.name for p in written]}
         serve_world = args.expand_to_ep
 
+    kv_cache_dtype = str(_model_args(args, preset, info, "quantize")["kv_cache_dtype"])
     manifest_fields["serve_command"] = serve_command(args,
                                                      layout,
                                                      serve_world,
                                                      quantization=_quantization(info),
-                                                     expert_parallel=use_ep)
+                                                     expert_parallel=use_ep,
+                                                     kv_cache_dtype=kv_cache_dtype)
     manifest_fields["files"] = inventory(stats_dir)
     manifest = _finish(layout, manifest_fields, started, keep_logs=args.keep_logs)
     logger.info("Calibration finished. Serve the model with:\n  %s", manifest_fields["serve_command"])

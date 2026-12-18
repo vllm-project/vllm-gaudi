@@ -67,6 +67,8 @@ QUANT_CONFIG=<output_dir>/<model_name>/maxabs_quant_<device>.json \
 
 The tensor parallel size must match the world size of the files in `<device>/`: the `--tp` of the run, or the target of `--unify-to-tp` or `--expand-to-ep`. If the run used expert parallelism, for example with the `deepseek` preset, the files hold the experts of each rank, so the printed command adds `--enable-expert-parallel` whenever the world size is greater than 1. For a checkpoint that is already quantized, such as the FP8 DeepSeek-R1, the tool does not pass `--quantization inc` in the phases or in the printed command: vLLM keeps the quantization method of the checkpoint, and `QUANT_CONFIG` enables INC. For more serving options, see [Intel® Neural Compressor](../quantization/inc.md).
 
+The KV cache dtype in the printed command is the one the QUANTIZE phase used: `fp8_inc` by default, and `auto` for the `mixtral` and `granite4` presets, which keep attention in BF16. See [Presets](reference.md#presets).
+
 ## Prerequisites
 
 - An Intel® Gaudi® 3 machine with vLLM and vLLM Hardware Plugin for Intel® Gaudi® installed (see [Installation](../../getting_started/installation.md)).

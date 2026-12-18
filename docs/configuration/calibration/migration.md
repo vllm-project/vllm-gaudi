@@ -78,6 +78,7 @@ The old scripts read a `.pkl` dataset (`-d`) or downloaded a Hugging Face datase
 | Result check | None. | The tool checks that every rank wrote its measurement files, runs a smoke evaluation of the quantized model, and writes `calibration_manifest.json`. |
 | Rerun into the same output directory | INC kept the scale files of the earlier run and computed scales only for modules missing from them. | The tool removes the earlier measurement and scale files before MEASURE, and the scale files before QUANTIZE. |
 | Expert parallel serving | The scripts printed no serve command. | The printed serve command adds `--enable-expert-parallel` in two cases: always with `--expand-to-ep`, and when the run used expert parallelism (for example, with the `deepseek` preset) and the world size for serving is greater than 1. |
+| KV cache dtype with the Mixtral and Granite 4 configs | Step 4 loaded the model with `kv_cache_dtype="fp8_inc"` and ran no inference. | The QUANTIZE phase runs a smoke evaluation, which fails on an FP8 KV cache while attention stays in BF16. The `mixtral` and `granite4` presets use `kv_cache_dtype=auto` in the QUANTIZE phase and in the printed serve command. |
 
 ## Dependencies
 

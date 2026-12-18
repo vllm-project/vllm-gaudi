@@ -215,9 +215,9 @@ A preset holds the settings that differ between model families. The tool matches
 
 | Preset | `model_type` | Name regex fallback | Blocklist | `scale_format` | Engine arguments | Environment |
 |--------|--------------|---------------------|-----------|----------------|------------------|-------------|
-| `mixtral` | `mixtral` | `^mixtral` | `self_attn`, `lm_head` | `CONST` | | |
+| `mixtral` | `mixtral` | `^mixtral` | `self_attn`, `lm_head` | `CONST` | `kv_cache_dtype=auto` (quantize phase only) | |
 | `deepseek` | `deepseek_v2`, `deepseek_v3`, `deepseek_v32` | `^deepseek` | `lm_head`, `mlp\.gate\b` | `scalar` | `enable_expert_parallel=True` | |
-| `granite4` | `granitemoehybrid` | `^granite-4` | `mamba`, `self_attn` | INC default | `gpu_memory_utilization=0.1`, `max_model_len=2048` | `VLLM_CONTIGUOUS_PA=false` |
+| `granite4` | `granitemoehybrid` | `^granite-4` | `mamba`, `self_attn` | INC default | `gpu_memory_utilization=0.1`, `max_model_len=2048`, `kv_cache_dtype=auto` (quantize phase only) | `VLLM_CONTIGUOUS_PA=false` |
 | `default` | any other | | none | INC default | | |
 
 Every preset starts from `max_num_seqs=32` and `max_model_len=4096`. The family engine arguments are applied on top of these values.
@@ -243,7 +243,7 @@ To see the resolved preset for a model, run `vllm-gaudi-calibrate print-config M
 - The tasks are validated in the phase process before the model is loaded. An unknown task fails the phase; use `list-tasks` to find valid names.
 - The QUANTIZE phase evaluates according to `--quantize-eval`: `smoke` runs the first task with `min(--smoke-limit, --limit)` samples, `full` runs all tasks with `--limit`, and `none` only loads the quantized model, which is enough for INC to write the scales.
 - If the tokenizer (or, for multimodal models, the processor) has no chat template, the tool logs a warning and runs the tasks on raw prompts, with `--no-chat-template` behavior.
-- Each phase uses seed `42`, the lm-eval vLLM model with `quantization="inc"`, and the KV cache dtype `auto` in MEASURE and `fp8_inc` in QUANTIZE. For a checkpoint that is already quantized, such as an FP8 checkpoint, the tool does not pass `quantization`, so vLLM keeps the method declared in the checkpoint, and `QUANT_CONFIG` enables INC on top of it. See [Serving the Calibrated Model](calibration.md#serving-the-calibrated-model).
+- Each phase uses seed `42`, the lm-eval vLLM model with `quantization="inc"`, and the KV cache dtype `auto` in MEASURE and `fp8_inc` in QUANTIZE, unless the [preset](#presets) sets another value. For a checkpoint that is already quantized, such as an FP8 checkpoint, the tool does not pass `quantization`, so vLLM keeps the method declared in the checkpoint, and `QUANT_CONFIG` enables INC on top of it. See [Serving the Calibrated Model](calibration.md#serving-the-calibrated-model).
 
 ## Environment Variables
 
