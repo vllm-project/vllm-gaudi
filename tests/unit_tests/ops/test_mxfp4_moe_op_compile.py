@@ -162,6 +162,25 @@ def test_in_graph_call_skips_the_nested_wrapper_only_while_compiling(ops, monkey
     assert calls == [ops._mxfp4_fused_fwd]
 
 
+@pytest.mark.parametrize("chunk_sizes, expected", [([], (0, 0)), ([64], (64, 4))])
+def test_total_experts_only_with_explicit_chunk_size(ops, monkeypatch, chunk_sizes, expected):
+    """MXFP4 gets total_experts only together with a chunk size from VLLM_MOE_CHUNK, as before."""
+    seen = []
+
+    def recording_fused_fwd(*args):
+        seen.append(args[-2:])  # (chunk_size, total_experts)
+        return args[0]
+
+    monkeypatch.setattr(torch, "compile", lambda fn, **kwargs: fn)
+    monkeypatch.setattr(ops, "_mxfp4_fused_fwd", recording_fused_fwd)
+    op = _make_moe_op(ops)
+    op.chunk_size_list, op.token_boundary_list = chunk_sizes, [1024] * len(chunk_sizes)
+
+    op(*_inputs())
+
+    assert seen == [expected]
+
+
 def test_first_moe_op_per_process_logs_in_graph_call_once(ops, caplog):
     ops._mxfp4_moe_op_logged = False
     with caplog.at_level("DEBUG", logger="vllm"):

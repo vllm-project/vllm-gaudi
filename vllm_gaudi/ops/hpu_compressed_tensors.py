@@ -1073,6 +1073,7 @@ class HPUCompressedTensorsWNA16MoEMethod(CompressedTensorsWNA16MarlinMoEMethod):
             experts_min,
             experts_max,
             native_int4=want_native_int4,
+            global_num_experts=layer.global_num_experts,
         )
         # Per-expert views into the stacked Parameters. The model runner calls the
         # same method again after moving the model, so the two cannot drift apart.
