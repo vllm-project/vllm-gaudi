@@ -1640,7 +1640,8 @@ class _TinyGenerationModel(torch.nn.Module):
 
 
 def test_get_model_returns_the_model_behind_torch_compile():
-    """Without regional compilation the runner holds torch.compile(adapter); generate must stay a supported task."""
+    """Without regional compilation the runner holds torch.compile of the adapter, or of the bare model for pooling
+    models; the tasks must still be read from the model inside."""
     from vllm_gaudi.v1.worker.hpu_model_runner import HpuModelAdapter
 
     model = _TinyGenerationModel()
@@ -1649,6 +1650,6 @@ def test_get_model_returns_the_model_behind_torch_compile():
     adapter.model = model
     runner = HPUModelRunner.__new__(HPUModelRunner)
 
-    for runner.model in (model, adapter, torch.compile(adapter)):
+    for runner.model in (model, adapter, torch.compile(model), torch.compile(adapter)):
         assert runner.get_model() is model
         assert runner.get_supported_generation_tasks() == ["generate"]
