@@ -31,11 +31,20 @@ _run_gemma3_load_generate_test() {
     echo "✅ Test with multimodal-support with multiple images gemma-3-27b-it passed."
 }
 
+# HunYuan V1 dense: upstream serves it on the Transformers backend; the plugin vendors the native model.
+# Called from _run_basic_load_generate_test: a 9th load_generate_c member would run that group sequentially.
+_run_hunyuan_dense_load_generate_test() {
+    echo "➡️ Testing Hunyuan-0.5B-Instruct..."
+    VLLM_SKIP_WARMUP=true python -u "${VLLM_GAUDI_PREFIX}/tests/full_tests/generate.py" --model tencent/Hunyuan-0.5B-Instruct --max-model-len 4096
+    echo "✅ Test with Hunyuan-0.5B-Instruct passed."
+}
+
 # Basic model test
 _run_basic_load_generate_test() {
     echo "➡️ Testing basic model with vllm-hpu plugin v1..."
     VLLM_SKIP_WARMUP=true python -u "${VLLM_GAUDI_PREFIX}/tests/full_tests/generate.py" --model facebook/opt-125m
     echo "✅ Test with basic model passed."
+    _run_hunyuan_dense_load_generate_test
 }
 
 # Qwen2-MoE: upstream serves it on the Transformers backend; the plugin builds it with the HPU Qwen3-MoE model
