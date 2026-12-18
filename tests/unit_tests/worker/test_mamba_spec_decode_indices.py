@@ -92,6 +92,61 @@ def test_spec_decode_resumes_from_last_accepted_slot():
     assert conv_offsets.tolist() == [1, 0, 0, 0]
 
 
+@pytest.mark.parametrize("num_computed_a, expected_a", [(6, 2), (5, 1), (3, 1), (9, 2)],
+                         ids=["accepted", "rejected", "rollback", "clamped"])
+def test_earlier_pp_stage_resumes_from_last_accepted_slot(num_computed_a, expected_a):
+    """An earlier pipeline stage settles the accepted count of a decode step when the request is next scheduled,
+    which can be after a step of another batch. A KV-load rollback resumes from slot 0."""
+    runner = _make_runner_stub([_make_request("a", [1, 2]), _make_request("b", [3, 4]), _make_request("c", [5, 6])])
+    runner._mamba_state_col, runner._pp_mamba_pending = {}, {}
+    for name in ("_pp_record_mamba_spec_step", "_pp_settle_mamba_spec_steps"):
+        setattr(runner, name, types.MethodType(getattr(HPUModelRunner, name), runner))
+    # "a" and "b" decode 4 known tokens and one draft each; "c" runs a prefill chunk.
+    runner._mamba_num_accepted["c"] = 2
+    num_scheduled, drafts = dict(a=2, b=2, c=3), dict(a=[7], b=[8])
+    step = types.SimpleNamespace(num_scheduled_tokens=num_scheduled, scheduled_spec_decode_tokens=drafts)
+    runner._pp_record_mamba_spec_step(step, num_decodes=2, num_reqs=3)
+    assert runner._pp_mamba_pending == {"a": (5, 2), "b": (5, 2)}
+
+    def scheduled(**num_computed):
+        cached = types.SimpleNamespace(req_ids=list(num_computed), num_computed_tokens=list(num_computed.values()))
+        return types.SimpleNamespace(scheduled_cached_reqs=cached)
+
+    runner._pp_settle_mamba_spec_steps(scheduled())
+    assert set(runner._pp_mamba_pending) == {"a", "b"}
+    runner._pp_settle_mamba_spec_steps(scheduled(a=num_computed_a, b=5))
+
+    assert runner._mamba_num_accepted == {"a": expected_a, "b": 1, "c": 1}
+    assert runner._pp_mamba_pending == {}
+    load, _, conv_offsets = HPUModelRunner._prepare_mamba_spec_decode_idxs(runner, [0, 1, 2],
+                                                                           target_bs=4,
+                                                                           num_tokens=1 + NUM_SPEC)
+    # Slot k of "a" is block k + 1.
+    assert load[1].tolist() == [expected_a, 3, 5, PAD_BLOCK_ID]
+    assert conv_offsets.tolist() == [expected_a - 1, 0, 0, 0]
+
+
+@pytest.mark.parametrize("pp, mamba_layers, mamba_spec_decode, prefix_caching, refused", [
+    (2, 4, True, False, False),
+    (2, 0, False, False, False),
+    (1, 4, False, True, False),
+    (2, 4, False, False, True),
+    (2, 4, True, True, True),
+])
+def test_pp_spec_decode_refuses_recurrent_layers_earlier_stages_cannot_rewind(pp, mamba_layers, mamba_spec_decode,
+                                                                              prefix_caching, refused):
+    runner = types.SimpleNamespace(parallel_config=types.SimpleNamespace(pipeline_parallel_size=pp),
+                                   speculative_config=types.SimpleNamespace(num_speculative_tokens=NUM_SPEC),
+                                   num_mamba_like_layers=mamba_layers,
+                                   _mamba_spec_decode=mamba_spec_decode,
+                                   use_prefix_caching=prefix_caching)
+    if not refused:
+        HPUModelRunner._check_pp_spec_decode_recurrent_layers(runner)
+        return
+    with pytest.raises(NotImplementedError, match="all Mamba2 and prefix caching is off"):
+        HPUModelRunner._check_pp_spec_decode_recurrent_layers(runner)
+
+
 def test_step_without_drafts_still_resumes_from_last_accepted_slot():
     """A step that schedules no drafts must not fall back to slot 0."""
     runner = _make_runner_stub([_make_request("a", [1, 2]), _make_request("b", [3, 4])])
