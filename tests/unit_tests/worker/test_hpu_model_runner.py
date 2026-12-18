@@ -1621,3 +1621,35 @@ def test_encoder_cache_width_reads_the_model_behind_torch_compile():
 
     for runner.model in (adapter, torch.compile(adapter)):
         assert runner._encoder_output_width() == 64
+
+
+class _TinyGenerationModel(torch.nn.Module):
+    """Smallest module upstream's interface checks accept as a text generation model."""
+
+    def __init__(self, *, vllm_config=None, prefix: str = ""):
+        super().__init__()
+
+    def embed_input_ids(self, input_ids):
+        return input_ids
+
+    def forward(self, input_ids, positions):
+        return input_ids
+
+    def compute_logits(self, hidden_states):
+        return hidden_states
+
+
+def test_get_model_returns_the_model_behind_torch_compile():
+    """Without regional compilation the runner holds torch.compile of the adapter, or of the bare model for pooling
+    models; the tasks must still be read from the model inside."""
+    from vllm_gaudi.v1.worker.hpu_model_runner import HpuModelAdapter
+
+    model = _TinyGenerationModel()
+    adapter = HpuModelAdapter.__new__(HpuModelAdapter)
+    torch.nn.Module.__init__(adapter)
+    adapter.model = model
+    runner = HPUModelRunner.__new__(HPUModelRunner)
+
+    for runner.model in (model, adapter, torch.compile(model), torch.compile(adapter)):
+        assert runner.get_model() is model
+        assert runner.get_supported_generation_tasks() == ["generate"]
