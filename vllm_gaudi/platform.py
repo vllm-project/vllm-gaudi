@@ -39,6 +39,8 @@ else:
 logger = init_logger()
 
 HPU_SCHEDULER_CLS = "vllm_gaudi.v1.core.sched.hpu_scheduler.HPUScheduler"
+# Hybrids whose recurrent layers are all Mamba2, validated with ngram speculative decoding and pipeline parallelism.
+_PP_NGRAM_MAMBA2_HYBRIDS = frozenset({"granitemoehybrid"})
 
 
 def _is_hpu_scheduler(scheduler_cls: object) -> bool:
@@ -467,21 +469,30 @@ class HpuPlatform(Platform):
         # told about: pooling is refused with a KV connector. --kv-offloading-size creates one only after this
         # hook runs, so it is checked as well. Of the speculative decoding methods only ngram, whose drafter runs on
         # the last stage and needs no model layers, is wired for pipeline parallelism, and only with HPUScheduler,
-        # which holds a step's drafts until its output is processed (see HPUScheduler). It is refused on models
-        # with recurrent layers: the earlier stages do not learn how many drafts the last stage accepted, so their
-        # recurrent state would resume from the wrong token. Ernie 4.5 VL MoE
-        # builds its visual token mask in embed_input_ids, which only the first stage runs, so later stages would
-        # route image tokens to the text experts. Sequence-parallel MoE is refused for every model: no model has
-        # been validated with it and pipeline parallelism on HPU.
+        # which holds a step's drafts until its output is processed (see HPUScheduler). Of the models with recurrent
+        # layers only Mamba2 hybrids (Granite 4.0-H) take it, without prefix caching: their earlier stages learn how
+        # many drafts the last stage accepted when the request is next scheduled, too late for the block boundary
+        # states that prefix caching shares. On other recurrent layers the earlier stages' state would resume from
+        # the wrong token. check_and_update_config runs this after contiguous PA turned prefix caching off. Ernie
+        # 4.5 VL MoE builds its visual token mask in embed_input_ids, which only the first stage runs, so later
+        # stages would route image tokens to the text experts. Sequence-parallel MoE is refused for every model: no
+        # model has been validated with it and pipeline parallelism on HPU.
         if getattr(parallel_config, "pipeline_parallel_size", 1) > 1:
+            is_hybrid = getattr(model_config, "is_hybrid", False)
+            mamba2_hybrid = is_hybrid and getattr(getattr(model_config, "hf_config", None), "model_type",
+                                                  None) in _PP_NGRAM_MAMBA2_HYBRIDS
             if getattr(parallel_config, "use_sequence_parallel_moe", False):
                 unsupported.append("sequence-parallel MoE with pipeline parallelism")
             if spec is not None and getattr(spec, "method", None) != "ngram":
                 unsupported.append("speculative decoding with pipeline parallelism")
-            elif spec is not None and (getattr(model_config, "is_hybrid", False)
-                                       or getattr(model_config, "is_attention_free", False)):
-                unsupported.append(
-                    "ngram speculative decoding with pipeline parallelism on models with recurrent layers")
+            elif spec is not None and (is_hybrid or getattr(model_config, "is_attention_free", False)) \
+                    and not mamba2_hybrid:
+                unsupported.append("ngram speculative decoding with pipeline parallelism on models with recurrent "
+                                   "layers other than Mamba2 (Granite 4.0-H)")
+            elif spec is not None and mamba2_hybrid and getattr(vllm_config.cache_config, "enable_prefix_caching",
+                                                                False):
+                unsupported.append("ngram speculative decoding with pipeline parallelism and prefix caching on Mamba2 "
+                                   "hybrids (pass --no-enable-prefix-caching)")
             elif spec is not None and not _is_hpu_scheduler(getattr(vllm_config.scheduler_config, "scheduler_cls",
                                                                     None)):
                 unsupported.append("ngram speculative decoding with pipeline parallelism and a custom scheduler")
