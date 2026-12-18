@@ -78,6 +78,7 @@ The old scripts read a `.pkl` dataset (`-d`) or downloaded a Hugging Face datase
 | Result check | None. | The tool checks that every rank wrote its measurement files, runs a smoke evaluation of the quantized model, and writes `calibration_manifest.json`. |
 | Rerun into the same output directory | INC kept the scale files of the earlier run and computed scales only for modules missing from them. | The tool removes the earlier measurement and scale files before MEASURE, and the scale files before QUANTIZE. |
 | Expert parallel serving | The scripts printed no serve command. | The printed serve command adds `--enable-expert-parallel` in two cases: always with `--expand-to-ep`, and when the run used expert parallelism (for example, with the `deepseek` preset) and the world size for serving is greater than 1. |
+| Measurement dumps | INC rewrote the measurement files after every model forward (`calibration_sample_interval` of 1). | INC rewrites them every 100 forwards and when the engine shuts down. The MEASURE phase is shorter, most of all for models with thousands of observed modules, and the result is the same. See [INC Configuration](reference.md#inc-configuration). |
 
 ## Dependencies
 
