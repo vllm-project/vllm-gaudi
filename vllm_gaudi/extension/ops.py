@@ -2031,7 +2031,9 @@ class VllmMixtureOfExpertsOpMXFP4(VllmMixtureOfExpertsOpBase):
         activation = _as_activation_str(activation)
         kwargs = self._get_extra_kwargs(tokens_num)
         chunk_size = kwargs.get("chunk_size", 0)
-        total_experts = kwargs.get("total_experts", 0)
+        # total_experts without an explicit chunk size has not been checked on hardware
+        # for the MXFP4 ops yet, so keep passing 0 there as before.
+        total_experts = kwargs.get("total_experts", 0) if "chunk_size" in kwargs else 0
 
         if self._cached_w13_views is None or self._cached_w2_views is None:
             self._cache_weight_lists()
