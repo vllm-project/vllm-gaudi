@@ -4628,7 +4628,15 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             if model_type is not None and model_type in ["gpt_oss"]:
                 sliding_block_size += 1
 
-            window_block_tables = [block_table[-sliding_block_size:] for block_table in block_tables_list]
+            exact_window = (model_type == "gemma4" and num_tokens == 1 and self.sliding_window >= decode_block_size)
+            if exact_window:
+                # Start at the block holding the oldest in-window key (exact window, as in prefill).
+                window_starts = [max(0, int(p) - self.sliding_window + 1) for p in index[:, 0].tolist()]
+                window_block_tables = [
+                    block_table[ws // decode_block_size:] for block_table, ws in zip(block_tables_list, window_starts)
+                ]
+            else:
+                window_block_tables = [block_table[-sliding_block_size:] for block_table in block_tables_list]
             # Sliding window blocks have scattered IDs (not identity layout),
             # so force non-contiguous mode to use gather-by-id fetch
             window_block_list, window_block_groups, window_block_usage = \
@@ -4637,6 +4645,14 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     padded_batch_size * num_tokens,
                     block_size=decode_block_size,
                     force_non_contiguous=True)
+            if exact_window:
+                # Non-positive usage = mask that block's first -usage offsets (see _set_block_mapping).
+                first = 0
+                for block_table, ws in zip(window_block_tables, window_starts):
+                    skip = ws % decode_block_size
+                    if skip:
+                        window_block_usage[first] = -skip
+                    first += len(block_table)
 
         if self.model_has_chunked_attention:
             chunk_size_in_blocks = (self.model.model.config.text_config.attention_chunk_size // decode_block_size)
@@ -7468,6 +7484,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     # decode_num_tokens tokens each request takes that share.
                     decode_seq_lengths = self._generate_seq_lengths(decode_bs, decode_num_blocks // decode_num_tokens,
                                                                     decode_block_size)
+                if (self.interleaved_sliding_window and self._get_model_type() == "gemma4" and decode_num_tokens == 1
+                        and self.sliding_window >= decode_block_size):
+                    # The exact decode window spans one block more than sliding_window // block_size at every
+                    # position except a block's last offset, where _generate_seq_lengths puts each dummy
+                    # decode. Decode one token earlier (same block count) so warmup builds the wider windows.
+                    decode_seq_lengths = [max(1, s - 1) for s in decode_seq_lengths]
                 block_id = 0
 
             # A step schedules at most max_num_tokens tokens. If drafts for every
@@ -9775,7 +9797,12 @@ class HPUAttentionMetadataProcessor:
 
         block_size = getattr(metadata, "block_size", self.block_size)
         mask = torch.arange(0, block_size, device=device, dtype=torch.int32).unsqueeze(0)
-        mask = mask >= block_usage.unsqueeze(-1)
+        if is_window_block:
+            # usage > 0: mask the unused tail; usage <= 0: mask the first -usage offsets.
+            usage = block_usage.unsqueeze(-1)
+            mask = torch.where(usage > 0, mask >= usage, mask < -usage)
+        else:
+            mask = mask >= block_usage.unsqueeze(-1)
         attn_bias = (torch.zeros_like(mask, dtype=dtype).masked_fill_(mask, -math.inf))
 
         if not is_fake_hpu():
