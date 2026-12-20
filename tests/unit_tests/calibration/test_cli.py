@@ -20,22 +20,23 @@ def test_run_flags_round_trip():
     ns = parse("run", "m", "-o", "out", "--tasks", "gsm8k", "wikitext", "--limit", "16", "--num-fewshot", "0",
                "--max-gen-toks", "64", "--include-path", "tasks", "--no-chat-template", "--no-fewshot-as-multiturn",
                "--tp", "4", "--expert-parallel", "--batch-size", "8", "--max-num-seqs", "16", "--max-model-len", "2048",
-               "--enforce-eager", "--gpu-memory-utilization", "0.5", "--trust-remote-code", "--dtype", "float16",
-               "--max-images", "2", "--image-max-side", "0", "--engine-arg", "block_size=256", "--engine-arg",
-               'hf_overrides={"a": 1}', "--env", "VLLM_SKIP_WARMUP=false", "--phases", "quantize", "--quantize-eval",
-               "full", "--smoke-limit", "4", "--no-postprocess", "--unify-to-tp", "2", "--scale-method", "maxabs_pow2",
-               "--scale-format", "CONST", "--blocklist", "lm_head", "mlp", "--allowlist", "proj", "--input-backoff",
-               "0.25", "--weight-backoff", "0.5", "--device-for-scales", "GAUDI2", "--measure-exclude", "NONE",
-               "--dynamic-quantization", "--quantize-vision-tower", "--measure-config", "m.json", "--quant-config",
-               "q.json", "--multi-node", "--quant-config-buffer", "buf.json", "--device", "g2", "--modality", "text",
-               "--dry-run", "--keep-logs")
+               "--enforce-eager", "--warmup", "--gpu-memory-utilization", "0.5", "--trust-remote-code", "--dtype",
+               "float16", "--max-images", "2", "--image-max-side", "0", "--engine-arg", "block_size=256",
+               "--engine-arg", 'hf_overrides={"a": 1}', "--env", "VLLM_SKIP_WARMUP=false", "--phases", "quantize",
+               "--quantize-eval", "full", "--smoke-limit", "4", "--no-postprocess", "--unify-to-tp", "2",
+               "--scale-method", "maxabs_pow2", "--scale-format", "CONST", "--blocklist", "lm_head", "mlp",
+               "--allowlist", "proj", "--input-backoff", "0.25", "--weight-backoff", "0.5", "--device-for-scales",
+               "GAUDI2", "--measure-exclude", "NONE", "--dynamic-quantization", "--quantize-vision-tower",
+               "--measure-config", "m.json", "--quant-config", "q.json", "--multi-node", "--quant-config-buffer",
+               "buf.json", "--device", "g2", "--modality", "text", "--dry-run", "--keep-logs")
     args = cli.calibration_args(ns)
     assert args.tasks == ["gsm8k", "wikitext"]
     assert (args.limit, args.num_fewshot, args.max_gen_toks, args.include_path) == (16, 0, 64, "tasks")
     assert not args.apply_chat_template and not args.fewshot_as_multiturn
     assert (args.tp, args.expert_parallel, args.batch_size, args.max_num_seqs, args.max_model_len) == (4, True, 8, 16,
                                                                                                        2048)
-    assert args.enforce_eager and args.trust_remote_code and args.multi_node and args.dry_run and args.keep_logs
+    assert args.enforce_eager and args.warmup and args.trust_remote_code and args.multi_node and args.dry_run
+    assert args.keep_logs
     assert (args.gpu_memory_utilization, args.dtype, args.max_images, args.image_max_side) == (0.5, "float16", 2, 0)
     assert args.engine_args == {"block_size": 256, "hf_overrides": {"a": 1}}
     assert args.env == {"VLLM_SKIP_WARMUP": "false"}

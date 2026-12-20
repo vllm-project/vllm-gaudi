@@ -109,6 +109,10 @@ def _add_run_options(parser: argparse.ArgumentParser) -> None:
     eng.add_argument("--max-num-seqs", type=int, help="vLLM max_num_seqs (preset default 32).")
     eng.add_argument("--max-model-len", type=int, help="vLLM max_model_len (preset default 4096, 8192 multimodal).")
     eng.add_argument("--enforce-eager", action="store_true", help="Run without HPU graphs.")
+    eng.add_argument("--warmup",
+                     action="store_true",
+                     help="Warm the engine up before the phase runs, instead of compiling each shape "
+                     "when a request first uses it.")
     eng.add_argument("--gpu-memory-utilization", type=float, help="vLLM gpu_memory_utilization.")
     eng.add_argument("--dtype", default="bfloat16", help="Model dtype (default %(default)s).")
     eng.add_argument("--max-images", type=int, default=1, help="Images per prompt, multimodal only (default 1).")
@@ -253,6 +257,7 @@ def calibration_args(ns: argparse.Namespace) -> CalibrationArgs:
                            max_num_seqs=ns.max_num_seqs,
                            max_model_len=ns.max_model_len,
                            enforce_eager=ns.enforce_eager,
+                           warmup=ns.warmup,
                            gpu_memory_utilization=ns.gpu_memory_utilization,
                            trust_remote_code=ns.trust_remote_code,
                            dtype=ns.dtype,

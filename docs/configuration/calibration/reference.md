@@ -78,6 +78,7 @@ The options marked `unset` are written only when given: `--measure-exclude` to t
 | `--max-num-seqs` | preset (`32`) | vLLM `max_num_seqs`. |
 | `--max-model-len` | preset (`4096` text, `8192` multimodal, `2048` granite4) | vLLM `max_model_len`. |
 | `--enforce-eager` | off | Run without HPU graphs. |
+| `--warmup` | off | Warm the engine up before the phase runs. Without it, each prompt and decode shape is compiled when a request first uses it, which the log reports as `was not warmed-up!`. Warmup compiles every bucket instead, which is the better trade only when the run is long enough to use many of them; see [Warmup](#warmup). |
 | `--gpu-memory-utilization` | vLLM default (preset) | vLLM `gpu_memory_utilization`. The `granite4` preset sets `0.1`. |
 | `--dtype` | `bfloat16` | Model dtype. |
 | `--max-images` | `1` | Images per prompt, multimodal models only. |
@@ -245,13 +246,34 @@ To see the resolved preset for a model, run `vllm-gaudi-calibrate print-config M
 - If the tokenizer (or, for multimodal models, the processor) has no chat template, the tool logs a warning and runs the tasks on raw prompts, with `--no-chat-template` behavior.
 - Each phase uses seed `42`, the lm-eval vLLM model with `quantization="inc"`, and the KV cache dtype `auto` in MEASURE and `fp8_inc` in QUANTIZE. For a checkpoint that is already quantized, such as an FP8 checkpoint, the tool does not pass `quantization`, so vLLM keeps the method declared in the checkpoint, and `QUANT_CONFIG` enables INC on top of it. See [Serving the Calibrated Model](calibration.md#serving-the-calibrated-model).
 
+## Warmup
+
+The phases skip the engine warmup by default, and `--warmup` turns it on. Neither choice
+changes the measurements: on Gaudi 3 with Llama-3.1-8B, a run with warmup and a run without it
+agreed on 96.7% of the measured values, while two runs of the same configuration without
+warmup agreed on 77.5%. The measurements move between runs on their own, by more than the
+warmup moves them.
+
+What the choice does change is the time. Warmup compiles every bucket before the phase starts,
+and without it each shape is compiled when a request first uses it. Measured with 512 samples
+per task on one card:
+
+| | Warmup | Measure phase | Total |
+|---|---|---|---|
+| Default | — | 1834 s | 1835 s |
+| `--warmup` | 580 s | 1687 s | 2268 s |
+
+For this model, warmup costs more than the compilation it saves. It pays off when a single
+compilation is expensive enough to dominate: measuring Llama-3.1-405B on eight cards spent its
+first requests at 42 s each and its last at 18 s, all of the difference being compilation.
+
 ## Environment Variables
 
 The tool sets these variables for the MEASURE and QUANTIZE phase processes, on top of the inherited environment:
 
 | Variable | Value | When |
 |----------|-------|------|
-| `VLLM_SKIP_WARMUP` | `true` | Always. Warmup would feed synthetic activations to the observers. |
+| `VLLM_SKIP_WARMUP` | `true`, `false` with `--warmup` | Always, so that an inherited value cannot decide it. See [Warmup](#warmup). |
 | `PT_HPU_WEIGHT_SHARING` | `0` | Always. Weight sharing breaks INC module patching. |
 | `PT_HPU_ENABLE_LAZY_COLLECTIVES` | `true` | When `--tp` is greater than 1. |
 | Preset environment | see [Presets](#presets) | For example `VLLM_CONTIGUOUS_PA=false` for `granite4`. |

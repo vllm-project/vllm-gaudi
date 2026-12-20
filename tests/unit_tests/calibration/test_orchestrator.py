@@ -64,6 +64,27 @@ def test_phase_env_sets_quant_config_and_precedence():
     assert detect["VLLM_SKIP_WARMUP"] == "false"
 
 
+def test_warmup_option_decides_the_warmup_variable():
+    # The variable is always set, so that a value inherited from the caller cannot decide it.
+    base = {"VLLM_SKIP_WARMUP": "true"}
+    default = build_phase_env(base, quant_config="/m.json", tp=1, preset_env={}, user_env={})
+    assert default["VLLM_SKIP_WARMUP"] == "true"
+    warm = build_phase_env(base, quant_config="/m.json", tp=1, preset_env={}, user_env={}, warmup=True)
+    assert warm["VLLM_SKIP_WARMUP"] == "false"
+    user = build_phase_env(base,
+                           quant_config="/m.json",
+                           tp=1,
+                           preset_env={},
+                           user_env={"VLLM_SKIP_WARMUP": "true"},
+                           warmup=True)
+    assert user["VLLM_SKIP_WARMUP"] == "true"
+
+
+def test_warmup_option_reaches_the_phase_environment(tmp_path):
+    manifest = run_calibration(args(tmp_path, device="g3", warmup=True, dry_run=True), FakeRunner(QWEN))
+    assert manifest["phases"]["measure"]["env"]["VLLM_SKIP_WARMUP"] == "false"
+
+
 def test_dry_run_writes_configs_and_manifest_without_engine(tmp_path):
     runner = FakeRunner(QWEN)
     manifest = run_calibration(args(tmp_path, device="g3", dry_run=True), runner)
