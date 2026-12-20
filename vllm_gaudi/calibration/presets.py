@@ -80,8 +80,14 @@ MODEL_FAMILY_PRESETS: tuple[ModelFamilyPreset, ...] = (
         name_pattern=r"^deepseek",
         blocklist_names=("lm_head", r"mlp\.gate\b"),
         scale_format="scalar",
-        engine_args=_frozen({"enable_expert_parallel": True}),
-        notes="The MoE router gate stays in BF16; experts are measured with expert parallelism.",
+        engine_args=_frozen({
+            "enable_expert_parallel": True,
+            "gpu_memory_utilization": 0.15,
+            "max_model_len": 2048
+        }),
+        notes=("The MoE router gate stays in BF16; experts are measured with expert parallelism. "
+               "The weights leave little HBM for anything else, so the engine gets a small memory "
+               "budget and a short context."),
     ),
     ModelFamilyPreset(
         name="granite4",
