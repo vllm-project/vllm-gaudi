@@ -80,7 +80,9 @@ def test_warmup_option_decides_the_warmup_variable():
     assert user["VLLM_SKIP_WARMUP"] == "true"
 
 
-def test_warmup_option_reaches_the_phase_environment(tmp_path):
+def test_warmup_option_reaches_the_phase_environment(tmp_path, monkeypatch):
+    # The manifest records what a phase changes, so the inherited value decides what is in it.
+    monkeypatch.setenv("VLLM_SKIP_WARMUP", "true")
     manifest = run_calibration(args(tmp_path, device="g3", warmup=True, dry_run=True), FakeRunner(QWEN))
     assert manifest["phases"]["measure"]["env"]["VLLM_SKIP_WARMUP"] == "false"
 

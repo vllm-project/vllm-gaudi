@@ -248,24 +248,20 @@ To see the resolved preset for a model, run `vllm-gaudi-calibrate print-config M
 
 ## Warmup
 
-The phases skip the engine warmup by default, and `--warmup` turns it on. Neither choice
-changes the measurements: on Gaudi 3 with Llama-3.1-8B, a run with warmup and a run without it
-agreed on 96.7% of the measured values, while two runs of the same configuration without
-warmup agreed on 77.5%. The measurements move between runs on their own, by more than the
-warmup moves them.
+The phases skip the engine warmup by default, and `--warmup` turns it on. On the configuration
+tested, Llama-3.1-8B on one Gaudi 3 card, the choice did not move the measurements further than
+they move on their own: a run with warmup and a run without it agreed on 96.7% of the measured
+values, while two runs of the same configuration without warmup agreed on 77.5%. That is an
+observation from one model on one device, not a guarantee for every workload, but it means the
+warmup is not something the measurements require either way.
 
-What the choice does change is the time. Warmup compiles every bucket before the phase starts,
-and without it each shape is compiled when a request first uses it. Measured with 512 samples
-per task on one card:
-
-| | Warmup | Measure phase | Total |
-|---|---|---|---|
-| Default | — | 1834 s | 1835 s |
-| `--warmup` | 580 s | 1687 s | 2268 s |
-
-For this model, warmup costs more than the compilation it saves. It pays off when a single
-compilation is expensive enough to dominate: measuring Llama-3.1-405B on eight cards spent its
-first requests at 42 s each and its last at 18 s, all of the difference being compilation.
+What the choice does change is where the compilation happens. Warmup compiles every bucket
+before the phase starts; without it, each shape is compiled when a request first uses it, which
+the log reports as `was not warmed-up!`. For the model above, at the default of 512 samples per
+task, warmup cost several times the compilation time it saved, which is why it is off by
+default. The balance tips the other way when a single compilation is expensive enough to
+dominate: measuring Llama-3.1-405B on eight cards took more than twice as long per request at
+the start of a run as at the end, all of the difference being compilation.
 
 ## Environment Variables
 
