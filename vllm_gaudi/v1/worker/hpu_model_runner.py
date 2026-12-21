@@ -1823,6 +1823,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self._mamba_spec_decode = False
         self._mamba_num_accepted: dict[str, int] = {}
         self._mamba_state_col: dict[str, int] = {}
+        # Pipeline parallelism, earlier stages: req_id -> (tokens up to the first query token, most valid tokens) of
+        # the request's last decode step, until the step's accepted count is known (_pp_settle_mamba_spec_steps).
+        self._pp_mamba_pending: dict[str, tuple[int, int]] = {}
         # The block tables that hold those slots (see may_reinitialize_input_batch).
         self._mamba_spec_group_ids: frozenset[int] = frozenset()
         # Async scheduling with speculative decoding keeps the previous step's
@@ -2113,6 +2116,38 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             curr_cols.append(curr)
             self._mamba_state_col[req_id] = curr
         return prev_cols, curr_cols
+
+    def _pp_record_mamba_spec_step(self, scheduler_output: "SchedulerOutput", num_decodes: int, num_reqs: int) -> None:
+        """Earlier pipeline stage: the Mamba2 bookkeeping the last stage does when it samples (see sample_tokens).
+
+        Prefill rows leave their state in slot 0. A decode row's accepted count is known here only once the
+        request is scheduled again, so the step is kept until then (_pp_settle_mamba_spec_steps).
+        """
+        for i, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
+            if i >= num_decodes:
+                self._mamba_num_accepted[req_id] = 1
+                self._mamba_state_col.pop(req_id, None)
+                self._pp_mamba_pending.pop(req_id, None)
+                continue
+            num_drafts = len(scheduler_output.scheduled_spec_decode_tokens.get(req_id, ()))
+            num_running = (int(self.input_batch.num_computed_tokens_cpu[i]) +
+                           scheduler_output.num_scheduled_tokens[req_id] - num_drafts)
+            self._pp_mamba_pending[req_id] = (num_running, 1 + num_drafts)
+
+    def _pp_settle_mamba_spec_steps(self, scheduler_output: "SchedulerOutput") -> None:
+        """Earlier pipeline stage: set the accepted count of a request's last decode step when it is scheduled again.
+
+        The scheduler rolled num_computed_tokens back past the rejected drafts, so the step's valid tokens, what the
+        last stage stores in _mamba_num_accepted, are num_computed_tokens - num_running + 1. Requests left out of
+        this step keep their record (pipeline parallelism alternates batches). A KV-load rollback gives a count
+        below 1: resume from slot 0. Without prefix caching the slots are the request's own, so no state is copied.
+        """
+        cached = scheduler_output.scheduled_cached_reqs
+        for req_id, num_computed in zip(cached.req_ids, cached.num_computed_tokens):
+            step = self._pp_mamba_pending.pop(req_id, None)
+            if step is not None:
+                num_running, max_valid = step
+                self._mamba_num_accepted[req_id] = min(max(num_computed - num_running + 1, 1), max_valid)
 
     def _copy_mamba_spec_boundary_states(self, scheduler_output: "SchedulerOutput", num_decodes: int) -> None:
         """Copy the Mamba2 states at block boundaries that this step's accepted tokens crossed (prefix caching).
@@ -2733,10 +2768,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # generator so the resumed request continues the same random stream.
         preempted_req_ids = scheduler_output.preempted_req_ids or set()
         dropped_req_ids = scheduler_output.finished_req_ids | preempted_req_ids
+        if self._pp_mamba_pending:
+            self._pp_settle_mamba_spec_steps(scheduler_output)
         for req_id in dropped_req_ids:
             req_state = self.requests.pop(req_id, None)
             self._pending_placeholder_repair.pop(req_id, None)
             self._pp_fed_drafts.pop(req_id, None)
+            self._pp_mamba_pending.pop(req_id, None)
             # Speculative decoding's Mamba2 state slots: a resumed request computes its state again, from a
             # prefix cache hit if there is one (as upstream's cleanup_mamba_state_idx).
             self._mamba_num_accepted.pop(req_id, None)
@@ -6197,6 +6235,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             htorch.core.mark_step()
 
         if not self.is_last_pp_rank:
+            if self._mamba_spec_decode:
+                self._pp_record_mamba_spec_step(scheduler_output, num_decodes, num_reqs)
             return self._non_last_pp_rank_output(scheduler_output, warmup_mode)
 
         if self.use_structured_output and (logits_decode or logits_prompt):
@@ -6519,6 +6559,18 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             ", moving along the block table with prefix caching" if self.use_prefix_caching else "")
         return True
 
+    def _check_pp_spec_decode_recurrent_layers(self) -> None:
+        """Refuse speculative decoding with pipeline parallelism on recurrent layers earlier stages cannot rewind.
+
+        Earlier stages learn a step's accepted drafts only for Mamba2 layers without prefix caching (see
+        _pp_settle_mamba_spec_steps). The platform refuses the other models at startup by model type; this checks the
+        layers this stage loaded.
+        """
+        if (self.parallel_config.pipeline_parallel_size > 1 and self.speculative_config
+                and self.num_mamba_like_layers > 0 and (not self._mamba_spec_decode or self.use_prefix_caching)):
+            raise NotImplementedError("Speculative decoding with pipeline parallelism supports recurrent layers only "
+                                      "if they are all Mamba2 and prefix caching is off.")
+
     @with_thread_limits()
     def load_model(self) -> None:
         import habana_frameworks.torch.core as htcore
@@ -6552,6 +6604,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self.model_memory_usage = m.consumed_device_memory
         logger.info("Loading model weights took %.4f GB", self.model_memory_usage / float(2**30))
         self._mamba_spec_decode = self._uses_mamba2_spec_decode()
+        self._check_pp_spec_decode_recurrent_layers()
 
         if self._is_quant_with_inc():
             logger.info("Preparing model with INC..")

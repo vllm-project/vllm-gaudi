@@ -769,19 +769,68 @@ def test_ngram_with_pipeline_parallelism_resolves_a_scheduler_qualname(monkeypat
         _run_check_and_update_config(vllm_config)
 
 
-@pytest.mark.parametrize("flag", ["is_hybrid", "is_attention_free"])
+@pytest.mark.parametrize("flag, model_type", [("is_hybrid", "qwen3_next"), ("is_hybrid", "qwen3_5_moe"),
+                                              ("is_hybrid", "nemotron_h"), ("is_attention_free", "mamba2")])
 @pytest.mark.parametrize("pipeline_parallel_size", [1, 2])
-def test_ngram_with_pipeline_parallelism_fails_at_startup_on_models_with_recurrent_layers(flag, pipeline_parallel_size):
-    """Earlier stages do not learn the accepted drafts, so their recurrent state would resume from the wrong token."""
+def test_ngram_with_pipeline_parallelism_fails_at_startup_on_models_with_recurrent_layers(
+        flag, model_type, pipeline_parallel_size):
+    """Earlier stages learn the accepted drafts only for Mamba2 layers: other recurrent state would resume from the
+    wrong token. Only Granite 4.0-H is validated, so other Mamba2 hybrids (Nemotron-H) are refused too."""
     vllm_config = _engine_config(pipeline_parallel_size=pipeline_parallel_size, speculative_config=_ngram_spec())
     setattr(vllm_config.model_config, flag, True)
+    vllm_config.model_config.hf_config.model_type = model_type
     vllm_config.cache_config.mamba_page_size_padded = None
     if pipeline_parallel_size == 1:
         _run_check_and_update_config(vllm_config)
         return
-    feature = "ngram speculative decoding with pipeline parallelism on models with recurrent layers"
+    feature = ("ngram speculative decoding with pipeline parallelism on hybrid and attention-free models other than "
+               "Granite 4.0-H")
+    with pytest.raises(ValueError, match=f"HPU does not support: {re.escape(feature)}"):
+        _run_check_and_update_config(vllm_config)
+
+
+def _granite_hybrid_ngram_config(pipeline_parallel_size, enable_prefix_caching):
+    vllm_config = _engine_config(pipeline_parallel_size=pipeline_parallel_size, speculative_config=_ngram_spec())
+    vllm_config.model_config.is_hybrid = True
+    vllm_config.model_config.hf_config.model_type = "granitemoehybrid"
+    vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
+    vllm_config.cache_config.mamba_page_size_padded = None
+    return vllm_config
+
+
+@pytest.mark.parametrize("pipeline_parallel_size", [1, 2])
+def test_ngram_with_pipeline_parallelism_passes_startup_on_granite_hybrids_without_prefix_caching(
+        pipeline_parallel_size):
+    """Earlier stages of a Mamba2 hybrid learn the accepted drafts when the request is next scheduled."""
+    from vllm_gaudi.platform import HPU_SCHEDULER_CLS
+
+    vllm_config = _granite_hybrid_ngram_config(pipeline_parallel_size, enable_prefix_caching=False)
+    _run_check_and_update_config(vllm_config)
+    expected = HPU_SCHEDULER_CLS if pipeline_parallel_size > 1 else None
+    assert vllm_config.scheduler_config.scheduler_cls == expected
+
+
+@pytest.mark.parametrize("pipeline_parallel_size", [1, 2])
+def test_ngram_with_pipeline_parallelism_and_prefix_caching_fails_at_startup_on_granite_hybrids(pipeline_parallel_size):
+    """The earlier stages would learn the accepted drafts too late for the boundary states prefix caching shares."""
+    vllm_config = _granite_hybrid_ngram_config(pipeline_parallel_size, enable_prefix_caching=True)
+    if pipeline_parallel_size == 1:
+        _run_check_and_update_config(vllm_config)
+        return
+    feature = ("ngram speculative decoding with pipeline parallelism and prefix caching on Granite 4.0-H "
+               "(pass --no-enable-prefix-caching)")
     with pytest.raises(ValueError, match=f"HPU does not support: {re.escape(feature)}\\."):
         _run_check_and_update_config(vllm_config)
+
+
+def test_ngram_with_pipeline_parallelism_on_granite_hybrids_reads_the_final_prefix_caching_setting():
+    """Contiguous PA turns prefix caching off before the check, so the engine starts."""
+    vllm_config = _granite_hybrid_ngram_config(2, enable_prefix_caching=True)
+    vllm_config.model_config.max_model_len = 2048
+    vllm_config.model_config.get_sliding_window = lambda: None
+    with _runtime_flags(contiguous_pa=True):
+        _run_check_and_update_config(vllm_config)
+    assert vllm_config.cache_config.enable_prefix_caching is False
 
 
 def test_multimodal_models_pass_startup_with_pipeline_parallelism():
