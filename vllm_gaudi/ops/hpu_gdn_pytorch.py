@@ -41,9 +41,8 @@ _GDN_COMPUTE_DTYPE = torch.float32 if os.getenv("VLLM_GDN_COMPUTE_FP32", "1") ==
 _USE_EXACT_SOLVE = os.getenv("VLLM_GDN_EXACT_SOLVE", "0") == "1"
 
 
-@torch._dynamo.disable
 def _preprocess_qk_l2norm(q, k):
-    """L2norm in eager mode — HPU torch.compile miscompiles l2norm."""
+    """L2-normalise q and k in fp32."""
     q = _l2norm_last_dim(q.to(torch.float32))
     k = _l2norm_last_dim(k.to(torch.float32))
     return q, k
@@ -326,7 +325,9 @@ def _hpu_chunk_gdr_phase_b_optimized(
     N = torch.matmul(u_decay.transpose(-1, -2), k_h)  # [S,C,H,V,K]
     R = torch.matmul(w_decay.transpose(-1, -2), k_h)  # [S,C,H,K,K]
 
-    N_t = N.transpose(-1, -2)  # [S,C,H,K,V]
+    # permute, not transpose: the HPU bridge's transpose ignores the pre-allocated
+    # output on a recipe's first launch, so N_t is lost when it crosses recipes.
+    N_t = N.permute(0, 1, 2, 4, 3)  # [S,C,H,K,V]
 
     alpha = torch.exp(g_last).unsqueeze(-1).to(compute_dtype)
     k_eye = torch.eye(Kdim, dtype=compute_dtype, device=device).view(1, 1, 1, Kdim, Kdim)
@@ -538,11 +539,6 @@ def hpu_fused_gdn_gating(
     return g.unsqueeze(0), beta_out.unsqueeze(0)
 
 
-def _eager_read_state(state: torch.Tensor, idx: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    """Eager-only state read — isolates index_select from compiled graph."""
-    return state.index_select(0, idx).to(dtype)
-
-
 def hpu_fused_recurrent_gated_delta_rule(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -606,8 +602,6 @@ def hpu_fused_recurrent_gated_delta_rule(
         else:
             final_state = initial_state if inplace_final_state else initial_state.clone()
 
-        # Compute state indices and read state eagerly BEFORE reshapes,
-        # so the graph break from _eager_read_state comes first.
         if ssm_state_indices is not None:
             sidx_raw = ssm_state_indices.reshape(-1).to(dtype=torch.long, device=device)
             num_slots = final_state.shape[0]
@@ -623,7 +617,7 @@ def hpu_fused_recurrent_gated_delta_rule(
             sidx_store = torch.remainder(
                 ssm_store_indices.reshape(-1).to(dtype=torch.long, device=device), final_state.shape[0])
 
-        h_batch = _eager_read_state(final_state, sidx, _GDN_COMPUTE_DTYPE)
+        h_batch = final_state.index_select(0, sidx).to(_GDN_COMPUTE_DTYPE)
 
         # Flatten token axis.
         # Compute dtype controlled by VLLM_GDN_COMPUTE_FP32 env var (default:
@@ -640,7 +634,6 @@ def hpu_fused_recurrent_gated_delta_rule(
 
         out_full = torch.zeros(num_seqs, HV, Vdim, dtype=v.dtype, device=device)
 
-        # Inline compute (no separate function boundary for this test).
         q_s = qf * scale
         h_batch = h_batch * torch.exp(gf).to(h_batch.dtype).unsqueeze(-1).unsqueeze(-1)
         proj = torch.matmul(h_batch, kf.unsqueeze(-1)).squeeze(-1)
@@ -648,7 +641,7 @@ def hpu_fused_recurrent_gated_delta_rule(
         h_batch = h_batch + v_new.unsqueeze(-1) * kf.unsqueeze(2)
         out_batch = torch.matmul(h_batch, q_s.unsqueeze(-1)).squeeze(-1)
 
-        # Direct index_copy_ (no eager wrapper for this test).
+        # In-place write of the new state.
         final_state.index_copy_(0, sidx_store, h_batch.to(final_state.dtype))
         out_full = out_batch.to(v.dtype)
 

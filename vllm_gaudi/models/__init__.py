@@ -22,14 +22,6 @@ def register_model():
     ModelRegistry.register_model("Qwen3VLMoeForConditionalGeneration",
                                  "vllm_gaudi.models.qwen3_vl_moe:HpuQwen3_VLMoeForConditionalGeneration")
 
-    # HunYuanDenseV1ForCausalLM / HunYuanMoEV1ForCausalLM are intentionally not
-    # overridden here: upstream vLLM (#53615) deleted the native
-    # vllm.model_executor.models.hunyuan_v1 module our HPU subclasses derived
-    # from and now serves both architectures through the Transformers modeling
-    # backend. The override only added .contiguous() on the qk-norm reshape
-    # views of the deleted HunYuanAttention, so it has nothing left to
-    # specialize. The platform refuses the Transformers backend at startup.
-
     from vllm_gaudi.models.minimax_m2 import HpuMiniMaxM2ForCausalLM  # noqa: F401
     ModelRegistry.register_model("MiniMaxM2ForCausalLM", "vllm_gaudi.models.minimax_m2:HpuMiniMaxM2ForCausalLM")
 
@@ -92,6 +84,9 @@ def register_model():
     ModelRegistry.register_model("ExaoneForCausalLM", "vllm_gaudi.models.exaone:ExaoneForCausalLM")
     # Same for Seed-OSS (vllm-project/vllm#59701), through upstream's native Qwen3 model without q/k-norm.
     ModelRegistry.register_model("SeedOssForCausalLM", "vllm_gaudi.models.seed_oss:HpuSeedOssForCausalLM")
+    # Same for HunYuan V1 dense and MoE (vllm-project/vllm#53615), vendored with the HPU attention layout fix.
+    ModelRegistry.register_model("HunYuanDenseV1ForCausalLM", "vllm_gaudi.models.hunyuan_v1:HunYuanDenseV1ForCausalLM")
+    ModelRegistry.register_model("HunYuanMoEV1ForCausalLM", "vllm_gaudi.models.hunyuan_v1:HunYuanMoEV1ForCausalLM")
 
     import vllm_gaudi.models.gptoss_mxfp4  # noqa: F401
     import vllm_gaudi.models.qwen3_next  # noqa: F401

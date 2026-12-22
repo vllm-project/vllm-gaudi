@@ -88,8 +88,10 @@ def get_features():
         Value('fp32_softmax', Any(ModelType('qwen2'), ModelType('qwen2_5_vl'))),
         Value(
             'fused_block_softmax_adjustment',
+            # Gemma4: concurrent decode past the sliding window gives corrupted output with the fused
+            # kernel in the compiled model, although the kernel matches the reference in isolation.
             All(VersionRange(">=1.22.0.494"), Hardware('gaudi3'), Kernel(block_softmax_adjustment),
-                Not(ModelType('qwen2')))),
+                Not(ModelType('qwen2')), Not(ModelType('gemma4')))),
         Value('fused_block_softmax', False),
         Value('flex_impl', False, env_var='VLLM_PROMPT_USE_FLEX_ATTENTION'),
         Value('fsdpa_impl', All(Kernel(fsdpa), Not(ModelType('mllama'))), env_var='VLLM_PROMPT_USE_FUSEDSDPA'),

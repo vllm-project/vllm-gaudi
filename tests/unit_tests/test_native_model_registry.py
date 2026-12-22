@@ -48,6 +48,8 @@ _VALIDATED_ARCHS = (
 _ADAPTED_ARCHS = (
     "Ernie4_5ForCausalLM",
     "ExaoneForCausalLM",
+    "HunYuanDenseV1ForCausalLM",
+    "HunYuanMoEV1ForCausalLM",
     "IQuestCoderForCausalLM",
     "InternLM3ForCausalLM",
     "LLaMAForCausalLM",
