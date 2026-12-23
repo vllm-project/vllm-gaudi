@@ -42,6 +42,7 @@ nav:
     - features/warmup.md
     - features/row_parallel_chunking.md
     - features/image_normalization.md
+    - features/qwen3.5-gdn-spec-guard.md
   - Design:
     - design/single_process_model_swap_arch_overview.md
   - Developer Guides:
