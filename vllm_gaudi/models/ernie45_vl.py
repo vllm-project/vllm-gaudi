@@ -38,18 +38,22 @@ class HpuErnie4_5_VLMoeForConditionalGeneration(Ernie4_5_VLMoeForConditionalGene
 def ernie4_5_vlmoemoe_forward_hpu(
     self,
     hidden_states: torch.Tensor,
-    visual_token_mask: torch.Tensor,
+    token_indices: tuple[torch.Tensor, torch.Tensor] | None,
     **kwargs: object,
 ) -> torch.Tensor:
     orig_shape = hidden_states.shape
     hidden_dim = hidden_states.shape[-1]
     hidden_states = hidden_states.view(-1, hidden_dim)
 
-    if visual_token_mask is not None and visual_token_mask.cpu().all():  # WA for HPU: fallback to CPU
+    if token_indices is not None and token_indices[0].numel() == 0:
         # only vision modal input
         router_logits, _ = self.vision_experts_gate(hidden_states.to(dtype=torch.float32))
         final_hidden_states = self.vision_experts(hidden_states=hidden_states, router_logits=router_logits)
-    elif visual_token_mask is not None and visual_token_mask.cpu().any():  # WA for HPU: fallback to CPU
+    elif token_indices is not None:
+        # Mixed input: run both expert sets on every token and blend by mask, keeping shapes static on HPU.
+        _, vision_indices = token_indices
+        visual_token_mask = torch.zeros((hidden_states.shape[0], 1), dtype=torch.bool, device=hidden_states.device)
+        visual_token_mask.index_fill_(0, vision_indices, True)
         text_token_mask = ~visual_token_mask
         text_router_logits, _ = self.text_experts_gate(hidden_states.to(dtype=torch.float32))
         text_experts_output = self.text_experts(hidden_states=hidden_states, router_logits=text_router_logits)
