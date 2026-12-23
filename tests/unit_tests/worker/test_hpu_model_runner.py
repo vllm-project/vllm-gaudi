@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from array import array
+
 import numpy as np
 import pytest
 import torch
@@ -140,7 +142,7 @@ def _schedule_new_request(*req_ids: str) -> SchedulerOutput:
                 mm_features=[],
                 sampling_params=SamplingParams(),
                 pooling_params=None,
-                block_ids=([0], ),
+                packed_block_ids=(array('i', [0]), ),
                 num_computed_tokens=0,
                 lora_request=None,
                 prefill_token_ids=[1, 2, 3],
@@ -309,7 +311,7 @@ def _new_requests_step(prefill_token_ids: dict[str, list[int]], sampling_params:
             mm_features=[],
             sampling_params=sampling_params,
             pooling_params=None,
-            block_ids=([0], ),
+            packed_block_ids=(array('i', [0]), ),
             num_computed_tokens=0,
             lora_request=None,
             prefill_token_ids=token_ids,
@@ -757,7 +759,7 @@ def test_new_request_padded_with_placeholder_drafts_samples_its_last_token(model
                              mm_features=[],
                              sampling_params=SamplingParams(),
                              pooling_params=None,
-                             block_ids=([0], ),
+                             packed_block_ids=(array('i', [0]), ),
                              num_computed_tokens=4,
                              lora_request=None,
                              prefill_token_ids=[1, 2, 3, 4, 5])
@@ -806,7 +808,7 @@ def test_update_states_kv_load_failure_drops_discarded_output(model_runner, dist
                              mm_features=[],
                              sampling_params=SamplingParams(),
                              pooling_params=None,
-                             block_ids=([0], ),
+                             packed_block_ids=(array('i', [0]), ),
                              num_computed_tokens=4,
                              lora_request=None,
                              prefill_token_ids=[1, 2, 3, 4, 5])
@@ -853,7 +855,7 @@ def test_partial_prefill_chunk_rows_with_structured_output(model_runner, dist_in
                              mm_features=[],
                              sampling_params=SamplingParams(),
                              pooling_params=None,
-                             block_ids=([0], ),
+                             packed_block_ids=(array('i', [0]), ),
                              num_computed_tokens=0,
                              lora_request=None,
                              prefill_token_ids=[1, 2, 3, 4, 5])
