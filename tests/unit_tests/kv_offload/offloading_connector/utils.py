@@ -41,6 +41,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
+    CommittedHits,
     DevicePointers,
     GPULoadStoreSpec,
     LoadStoreSpec,
@@ -141,7 +142,7 @@ class MockOffloadingSpec(OffloadingSpec):
         self.manager = MagicMock(spec=OffloadingManager)
         self.manager.prepare_load = lambda keys, positions, req_context: MockLoadStoreSpec(keys)
         self.manager.lookup.return_value = LookupResult.MISS
-        self.manager.commit_hits.return_value = {}
+        self.manager.commit_hits.return_value = CommittedHits({}, readable=True)
         self.manager.on_new_request.return_value = RequestOffloadingContext()
 
         # The connector worker now hands the offloading worker resolved DevicePointers
