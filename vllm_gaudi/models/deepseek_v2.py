@@ -119,6 +119,10 @@ def _hpu_deepseek_v2_model_forward(
     if chunked:
         hidden_states, residual = _all_gather_tokens(hidden_states, residual, num_tokens)
 
+    # The id after the last layer selects its output, as in EagleModelMixin._maybe_add_hidden_state.
+    if self.end_layer in self.aux_hidden_state_layers:
+        aux_hidden_states.append(hidden_states if residual is None else hidden_states + residual)
+
     hidden_states, _ = self.norm(hidden_states, residual)
     if len(aux_hidden_states) > 0:
         return hidden_states, aux_hidden_states
