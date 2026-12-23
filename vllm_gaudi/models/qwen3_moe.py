@@ -108,6 +108,9 @@ class HpuQwen3MoeModel(UpstreamQwen3MoeModel):
 
         if not get_pp_group().is_last_rank:
             return IntermediateTensors({"hidden_states": hidden_states, "residual": residual})
+        # The id after the last layer selects its output, as in EagleModelMixin._maybe_add_hidden_state.
+        if self.end_layer in self.aux_hidden_state_layers:
+            aux_hidden_states.append(hidden_states + residual)
         hidden_states, _ = self.norm(hidden_states, residual)
 
         if len(aux_hidden_states) > 0:
