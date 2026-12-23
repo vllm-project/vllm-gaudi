@@ -258,15 +258,11 @@ def shutdown(self) -> None:
 
 def CPUOffloadingWorker_init_(
     self,
-    kv_caches: CanonicalKVCaches,
-    blocks_per_chunk: int,
-    num_cpu_chunks: int,
-    mmap_region=None,
-    canonical_layout: bool = False,
-    defer_host_setup: bool = False,
-    prefault_shard: tuple[int, int] | None = None,
-    pin_pace: float = 2.0,
-    runtime=None,
+    endpoint=None,
+    *,
+    kv_caches: CanonicalKVCaches | None = None,
+    blocks_per_chunk: int = 1,
+    num_cpu_chunks: int = 0,
 ):
     """HPU CPUOffloadingWorker initializer.
 
@@ -275,33 +271,25 @@ def CPUOffloadingWorker_init_(
     explicit ``submit_store`` / ``submit_load`` API introduced upstream in
     vLLM PR #45053.
 
+    Since vLLM PR #72818 upstream builds the worker from a ``CPUEndpoint``,
+    which owns the CPU rows and copy engines but not the device KV tensors the
+    HPU handlers copy by block index. ``_hpu_create_worker`` therefore passes
+    ``kv_caches`` directly and no endpoint is created on HPU.
+
     Args:
+        endpoint: must be None. Only ``TieringOffloadingSpec.create_worker``
+            passes one (over a shared region its other tiers read and write,
+            which these private CPU tensors would silently bypass), so it is
+            refused.
         kv_caches: canonical GPU KV cache tensors to offload.
-        blocks_per_chunk: ratio of CPU page size to GPU page size. Renamed
-            from ``block_size_factor`` to match the upstream constructor
-            contract after vLLM PR #48150; the value is passed unchanged into
+        blocks_per_chunk: ratio of CPU page size to GPU page size, passed into
             the HPU ``SingleDirectionOffloadingHandler`` as its
             ``block_size_factor`` argument.
-        num_cpu_chunks: number of CPU chunks to allocate. Renamed from
-            ``num_cpu_blocks`` to match the upstream constructor contract
-            after vLLM PR #52615 (block -> chunk terminology refactor).
-        mmap_region: must be None. ``CPUOffloadingSpec`` passes a shared
-            region only on CUDA and XPU; ``TieringOffloadingSpec`` always passes one,
-            and its other tiers read and write that region, which these
-            private CPU tensors would silently bypass, so it is refused.
-        canonical_layout: unused on HPU (needs ``mmap_region``).
-        defer_host_setup: unused on HPU; upstream forces ``async_init`` off on
-            non-CUDA platforms (vLLM PR #66583), so the CPU tier is set up here.
-        prefault_shard: unused on HPU (shared-region pre-faulting only).
-        pin_pace: unused on HPU (background pinning only).
-        runtime: unused on HPU; upstream's per-platform ``DeviceRuntime``
-            (vLLM PR #70073) has no HPU registration, so copies stay here.
+        num_cpu_chunks: number of CPU chunks to allocate.
     """
-    if mmap_region is not None:
-        raise NotImplementedError("HPU CPU offloading does not support a shared offload region "
+    if endpoint is not None or kv_caches is None:
+        raise NotImplementedError("HPU CPU offloading does not support a CPU endpoint "
                                   "(TieringOffloadingSpec); use CPUOffloadingSpec.")
-    # HPU offloading does not use background host setup.
-    del canonical_layout, defer_host_setup, prefault_shard, pin_pace, runtime
     # Upstream resolves GPU block IDs to device pointers against the first data
     # ref of each group (vLLM PR #56076); keep its base/stride to invert that.
     ref_tensor = kv_caches.tensors[kv_caches.group_data_refs[0][0].tensor_idx].tensor
@@ -412,6 +400,9 @@ CPUOffloadingWorker.submit_store = submit_store
 CPUOffloadingWorker.submit_load = submit_load
 CPUOffloadingWorker.get_finished = worker_get_finished
 CPUOffloadingWorker.wait = worker_wait
+# Upstream orders the next forward after flushed stores on the device (vLLM PR
+# #71301) through handlers the HPU initializer does not create; wait on the host.
+CPUOffloadingWorker.make_compute_wait = worker_wait
 CPUOffloadingWorker.shutdown = worker_shutdown
 
 
@@ -531,4 +522,24 @@ def _hpu_get_worker(self, kv_caches: CanonicalKVCaches):
     return self._worker
 
 
+def _hpu_create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:
+    """HPU ``CPUOffloadingSpec.create_worker``: the HPU worker over private CPU tensors.
+
+    Upstream builds a ``LocalCPUEndpoint`` (vLLM PR #72818), which would
+    allocate a second set of CPU tensors that the HPU handlers never use. HPU
+    has no registered device runtime, so upstream never maps a shared region
+    here either.
+
+    Args:
+        kv_caches: canonicalized GPU KV caches to offload.
+
+    Returns:
+        The HPU ``CPUOffloadingWorker``.
+    """
+    return CPUOffloadingWorker(kv_caches=kv_caches,
+                               blocks_per_chunk=self.blocks_per_chunk,
+                               num_cpu_chunks=self.num_chunks)
+
+
 CPUOffloadingSpec.get_worker = _hpu_get_worker
+CPUOffloadingSpec.create_worker = _hpu_create_worker

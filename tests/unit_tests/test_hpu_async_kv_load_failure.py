@@ -2,7 +2,8 @@
 """HPUAsyncScheduler recovery from a failed synchronous KV load (kv_load_failure_policy="recompute").
 
 The step that loads a request's KV also completes its prompt, so under async scheduling the request's first decode
-step is scheduled before that step's output, which reports the failure, is processed.
+step is scheduled before that step's output, which reports the failure, is processed. Recovery evicts the failed
+blocks and preempts every running request that read them; each resumes as a new request through the prefix cache.
 """
 import sys
 from pathlib import Path
@@ -103,9 +104,9 @@ def _update(scheduler, scheduler_output, token_id: int, invalid_block_ids: set[i
     return {o.request_id: o.new_token_ids for outs in engine_outputs.values() for o in outs.outputs}
 
 
-def _num_output_tokens(scheduler_output, req_id: str) -> int:
-    cached = scheduler_output.scheduled_cached_reqs
-    return cached.num_output_tokens[cached.req_ids.index(req_id)]
+def _resumed(scheduler_output) -> dict[str, int]:
+    """Requests resumed after preemption in this step: req_id -> num_computed_tokens."""
+    return {new.req_id: new.num_computed_tokens for new in scheduler_output.scheduled_new_reqs}
 
 
 def test_failed_load_with_next_step_in_flight(scheduler):
@@ -129,7 +130,8 @@ def test_failed_load_with_next_step_in_flight(scheduler):
 
     step_n2 = scheduler.schedule()
     assert step_n2.num_scheduled_tokens["r"] == PROMPT
-    assert _num_output_tokens(step_n2, "r") == 0
+    assert "r" in step_n2.preempted_req_ids
+    assert _resumed(step_n2) == {"r": 0}
 
     # Step N+1 decoded over the KV that failed to load.
     assert "r" not in _update(scheduler, step_n1, token_id=12)
@@ -159,14 +161,15 @@ def test_shared_failed_block_with_next_step_in_flight(scheduler):
     assert step_n1.num_scheduled_tokens["sharing"] == 1
 
     _update(scheduler, step_n, token_id=11, invalid_block_ids=failed_blocks)
+    # Both read the failed blocks, so both are preempted.
     assert failing.num_computed_tokens == 0
-    # Back to what was computed before step N, not counting the step in flight.
-    assert sharing.num_computed_tokens == NUM_EXTERNAL
+    assert sharing.num_computed_tokens == 0
     assert sharing.num_output_placeholders == 0
 
     step_n2 = scheduler.schedule()
+    # The failing request recomputes its prompt and caches fresh blocks, which the sharing request hits again.
+    assert _resumed(step_n2) == {"failing": 0, "sharing": NUM_EXTERNAL}
     assert step_n2.num_scheduled_tokens["sharing"] == PROMPT - NUM_EXTERNAL
-    assert _num_output_tokens(step_n2, "sharing") == 0
     assert "sharing" not in _update(scheduler, step_n1, token_id=12)
     assert _update(scheduler, step_n2, token_id=13)["sharing"] == [13]
     assert list(sharing.output_token_ids) == [13]

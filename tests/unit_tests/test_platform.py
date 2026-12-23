@@ -418,6 +418,7 @@ def test_update_block_size_keeps_128_for_llama4_multi_backend_selection():
             block_size=128,
             user_specified_block_size=False,
             kv_cache_dtype_skip_layers=None,
+            sliding_window_cache_dtype=None,
         ),
     )
 
