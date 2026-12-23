@@ -86,6 +86,7 @@ class CalibrationArgs:
     max_num_seqs: int | None = None
     max_model_len: int | None = None
     enforce_eager: bool = False
+    warmup: bool = False
     gpu_memory_utilization: float | None = None
     trust_remote_code: bool = False
     dtype: str = "bfloat16"

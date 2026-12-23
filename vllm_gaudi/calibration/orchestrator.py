@@ -35,9 +35,9 @@ from vllm_gaudi.calibration.unify import unify_dir
 
 logger = logging.getLogger(__name__)
 
-# Environment every engine phase gets unless --env overrides it. Warmup would feed the
-# observers synthetic activations, and weight sharing breaks INC's module patching.
-PHASE_ENV_DEFAULTS = {"VLLM_SKIP_WARMUP": "true", "PT_HPU_WEIGHT_SHARING": "0"}
+# Environment every engine phase gets unless --env overrides it. Weight sharing breaks INC's
+# module patching.
+PHASE_ENV_DEFAULTS = {"PT_HPU_WEIGHT_SHARING": "0"}
 TP_ENV_DEFAULTS = {"PT_HPU_ENABLE_LAZY_COLLECTIVES": "true"}
 TERMINATE_TIMEOUT_S = 30
 # Cards in one Gaudi server. vLLM does not pick Ray on HPU for a world size larger than a node.
@@ -54,18 +54,25 @@ class PhaseRunner(Protocol):
         ...
 
 
-def build_phase_env(base_env: Mapping[str, str], *, quant_config: str | None, tp: int, preset_env: Mapping[str, str],
-                    user_env: Mapping[str, str]) -> dict[str, str]:
+def build_phase_env(base_env: Mapping[str, str],
+                    *,
+                    quant_config: str | None,
+                    tp: int,
+                    preset_env: Mapping[str, str],
+                    user_env: Mapping[str, str],
+                    warmup: bool = False) -> dict[str, str]:
     """Returns the environment of a phase child.
 
     Precedence, lowest first: the inherited environment, the tool defaults, the preset,
     then ``--env``. The defaults and the preset apply only to the INC phases; ``--env`` also
     applies to detection. ``QUANT_CONFIG`` is always the phase's own config, or absent.
+    ``VLLM_SKIP_WARMUP`` is always set, so that an inherited value cannot decide it.
     """
     env = dict(base_env)
     env.pop("QUANT_CONFIG", None)
     if quant_config is not None:
         env.update(PHASE_ENV_DEFAULTS)
+        env["VLLM_SKIP_WARMUP"] = "false" if warmup else "true"
         if tp > 1:
             env.update(TP_ENV_DEFAULTS)
         env.update(preset_env)
@@ -452,7 +459,8 @@ def run_calibration(args: CalibrationArgs, runner: PhaseRunner = subprocess_runn
                                   quant_config=str(cfg_path),
                                   tp=args.tp,
                                   preset_env=preset.env,
-                                  user_env=args.env)
+                                  user_env=args.env,
+                                  warmup=args.warmup)
             manifest_fields["phases"][phase] = {"env": redact_env(phase_env_overrides(env, os.environ))}
         return _finish(layout, manifest_fields, started, keep_logs=True)
 
@@ -461,7 +469,8 @@ def run_calibration(args: CalibrationArgs, runner: PhaseRunner = subprocess_runn
                               quant_config=_phase_config_path(args, config, path),
                               tp=args.tp,
                               preset_env=preset.env,
-                              user_env=args.env)
+                              user_env=args.env,
+                              warmup=args.warmup)
         spec = {"model_args": model_args[phase], "multimodal": info.is_multimodal, "eval": evaluation}
         result = runner(phase, spec, env, layout.logs_dir / f"{phase}.log")
         manifest_fields["phases"][phase] = {
