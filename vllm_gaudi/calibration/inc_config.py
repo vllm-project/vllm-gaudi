@@ -2,7 +2,8 @@
 """Generation of the Intel Neural Compressor ``QUANT_CONFIG`` files.
 
 The emitted keys and their order match what the legacy ``calibrate_model.sh`` wrote, so
-configs produced by either tool are interchangeable.
+configs produced by either tool are interchangeable. The one value that differs is
+``calibration_sample_interval``; see ``MEASURE_DUMP_INTERVAL``.
 """
 
 import json
@@ -14,6 +15,11 @@ from typing import Any
 
 from vllm_gaudi.calibration.layout import DEFAULT_OBSERVER, OutputLayout
 from vllm_gaudi.calibration.presets import ResolvedPreset
+
+# Model forwards between two dumps of the measurement files; INC dumps them once more when the engine shuts
+# down. A dump copies the state of every observer to the host and rewrites the files, so the legacy value 1
+# (a dump after every forward) takes most of the MEASURE phase of a model with thousands of observed modules.
+MEASURE_DUMP_INTERVAL = 100
 
 
 @dataclass(frozen=True)
@@ -57,7 +63,7 @@ def build_measure_config(preset: ResolvedPreset,
         "blocklist": _name_list(preset.blocklist_names),
         "quantize_weight": False,
         "dump_stats_path": dump_stats_path,
-        "calibration_sample_interval": 1,
+        "calibration_sample_interval": MEASURE_DUMP_INTERVAL,
     }
 
 
