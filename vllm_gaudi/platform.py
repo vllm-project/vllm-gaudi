@@ -507,7 +507,9 @@ class HpuPlatform(Platform):
             # Hybrid-GDN models (one live GDN state slot per request, no
             # accepted-prefix commit) diverge or crash under any spec method
             # (see issue #2022); fail at startup unless explicitly allowed.
-            if (HpuPlatform._num_gdn_layers(vllm_config) > 0
+            # Nemotron-H is Mamba2: its layers are counted only through the linear_attention -> mamba alias.
+            nemotron_h = getattr(getattr(model_config, "hf_text_config", None), "model_type", None) == "nemotron_h"
+            if (not nemotron_h and HpuPlatform._num_gdn_layers(vllm_config) > 0
                     and os.environ.get("VLLM_ALLOW_GDN_SPEC", "0").strip().lower() not in ("1", "true")):
                 unsupported.append("speculative decoding on hybrid-GDN models "
                                    "(set VLLM_ALLOW_GDN_SPEC=1 to continue without "

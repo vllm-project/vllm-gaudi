@@ -375,6 +375,13 @@ def test_no_gdn_spec_rejection_for_granitemoehybrid():
     assert _gdn_spec_rejections(cfg) == []
 
 
+def test_no_gdn_spec_rejection_for_nemotron_h():
+    # Mamba2 hybrid whose mamba layers the HPU layer counter also reports as linear_attention.
+    cfg = _fake_vllm_config(model_type="nemotron_h", gdn_layers=4, spec=_fake_spec_config())
+    cfg.model_config.hf_text_config = cfg.model_config.hf_config
+    assert _gdn_spec_rejections(cfg) == []
+
+
 @pytest.mark.parametrize("value", ["1", "true"])
 def test_gdn_spec_escape_hatch_env_values_allow_spec(value):
     os.environ["VLLM_ALLOW_GDN_SPEC"] = value
