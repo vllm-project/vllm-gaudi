@@ -8,6 +8,7 @@ from vllm.model_executor.layers.rotary_embedding import (RotaryEmbedding, Phi3Lo
                                                          YaRNScalingRotaryEmbedding, DeepseekScalingRotaryEmbedding,
                                                          MRotaryEmbedding)
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbeddingBase
+from vllm.model_executor.layers.rotary_embedding.gemma4_rope import Gemma4RotaryEmbedding
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -115,6 +116,18 @@ class HPURotaryEmbedding(RotaryEmbedding):
         key_rot = apply_rotary_pos_emb(key_rot, cos, sin, None, 0, rope_mode)
         key = torch.cat((key_rot, key_pass), dim=-1).reshape(key_shape)
         return query, key
+
+
+@Gemma4RotaryEmbedding.register_oot
+class HPUGemma4RotaryEmbedding(Gemma4RotaryEmbedding):
+    """Preserve proportional frequencies while using the HPU RoPE kernel.
+
+    The upstream cache includes identity-padded channels for partial RoPE.
+    The HPU implementation also supports Q-only calls on KV-sharing layers.
+    """
+
+    prepare_cos_sin = HPURotaryEmbedding.prepare_cos_sin
+    forward_oot = HPURotaryEmbedding.forward_oot
 
 
 @LinearScalingRotaryEmbedding.register_oot
