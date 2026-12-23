@@ -139,7 +139,7 @@ class MockOffloadingSpec(OffloadingSpec):
         super().__init__(config)
 
         self.manager = MagicMock(spec=OffloadingManager)
-        self.manager.prepare_load = lambda keys, req_context: MockLoadStoreSpec(keys)
+        self.manager.prepare_load = lambda keys, positions, req_context: MockLoadStoreSpec(keys)
         self.manager.lookup.return_value = LookupResult.MISS
         self.manager.commit_hits.return_value = {}
         self.manager.on_new_request.return_value = RequestOffloadingContext()
