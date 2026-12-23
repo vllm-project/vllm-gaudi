@@ -96,9 +96,10 @@ from vllm.v1.utils import CpuGpuBuffer
 from vllm_gaudi.v1.worker.hpu_input_batch import InputBatch, CachedRequestState, splice_placeholders
 from vllm.distributed.parallel_state import get_pp_group, get_dp_group, get_tp_group
 from vllm.sequence import IntermediateTensors
-from vllm.model_executor.models.interfaces import (supports_eagle3, supports_transcription)
+from vllm.model_executor.models.interfaces import supports_transcription
 from vllm.model_executor.models.interfaces_base import (VllmModelForPooling, is_pooling_model, is_text_generation_model)
 from vllm.tasks import GenerationTask, PoolingTask, SupportedTask
+from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import set_eagle3_aux_hidden_state_layers
 from vllm.v1.worker.utils import (AttentionGroup, prepare_kernel_block_sizes, sanity_check_mm_encoder_outputs)
 from vllm_gaudi.v1._vendored.sample.rejection_sampler import PLACEHOLDER_TOKEN_ID, RejectionSampler
 from vllm_gaudi.v1._vendored.spec_decode.eagle import EagleProposer
@@ -1679,7 +1680,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if self.supports_mm_inputs:
             self.is_mm_embed = self._make_buffer(self.max_num_tokens, dtype=torch.bool)
             self.model_config_copy = copy.deepcopy(self.model_config)
-        self.is_multimodal_raw_input_supported = (model_config.is_multimodal_raw_input_only_model)
+        # Upstream PR #74297 dropped ModelConfig.is_multimodal_raw_input_only_model; read the registry info it wrapped.
+        self.is_multimodal_raw_input_supported = model_config._model_info.supports_multimodal_raw_input_only
 
         if self.model_config.is_encoder_decoder:
             # Maximum length of the encoder input, only for encoder-decoder
@@ -6587,6 +6589,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             raise NotImplementedError("Speculative decoding with pipeline parallelism supports recurrent layers only "
                                       "if they are all Mamba2 and prefix caching is off.")
 
+    def _set_aux_hidden_state_layers(self) -> None:
+        """Select the target layers an EAGLE3 drafter reads: the draft config's, else the target model's defaults."""
+        set_eagle3_aux_hidden_state_layers(self.model.model, self.speculative_config)
+
     @with_thread_limits()
     def load_model(self) -> None:
         import habana_frameworks.torch.core as htcore
@@ -6724,12 +6730,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 #logger.info("Loading drafter model %s...", self.vllm_config.speculative_config.draft_model_config)
                 self.drafter.load_model(self.model.model)
                 if self.use_aux_hidden_state_outputs:
-                    if supports_eagle3(self.model.model):
-                        self.model.model.set_aux_hidden_state_layers(
-                            self.model.model.get_eagle3_default_aux_hidden_state_layers())
-                    else:
-                        raise RuntimeError("Model does not support EAGLE3 interface but "
-                                           "aux_hidden_state_outputs was requested")
+                    self._set_aux_hidden_state_layers()
             self.model_memory_usage = m.consumed_device_memory
             logger.info("Loading drafter model weights took %.4f GB", self.model_memory_usage / float(2**30))
             if hasattr(self.drafter, "model"):

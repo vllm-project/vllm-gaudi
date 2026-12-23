@@ -33,7 +33,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import NixlPu
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import NixlPushConnectorWorker  # noqa: E402
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager  # noqa: E402
 from vllm.v1.kv_cache_interface import (  # noqa: E402
-    AttentionSpec, KVCacheConfig, KVCacheGroup, MambaSpec, MLAAttentionSpec)
+    AttentionSpec, KVCacheBlockSpan, KVCacheConfig, KVCacheGroup, KVCacheMemory, KVCacheViews, MambaSpec,
+    MLAAttentionSpec)
 
 from tests.unit_tests.kv_offload.utils import create_vllm_config  # noqa: E402
 from vllm_gaudi.distributed.kv_transfer.kv_connector.v1 import hpu_nixl_connector as hpu  # noqa: E402
@@ -289,12 +290,24 @@ def test_hpu_registration_matches_upstream_shape(make_worker):
     # Upstream's form: one [B, H, N, 2C] tensor per layer, views of one int8 buffer.
     page = spec.page_size_bytes
     raw = torch.zeros(len(LAYERS) * NUM_BLOCKS * page, dtype=torch.int8)
-    upstream_caches = {
+    views = {
         name:
         raw[i * NUM_BLOCKS * page:(i + 1) * NUM_BLOCKS * page].view(DTYPE).view(NUM_BLOCKS, spec.num_kv_heads,
                                                                                 BLOCK_SIZE, 2 * HEAD_SIZE)
         for i, name in enumerate(LAYERS)
     }
+    # Upstream reads page placement from KVCacheViews.memory: LBHNC is one span per layer in pool 0.
+    spans = tuple(
+        KVCacheBlockSpan(pool=0, offset=i * NUM_BLOCKS * page, block_stride=page, length=page)
+        for i in range(len(LAYERS)))
+    memory = KVCacheMemory(base_tensors=(raw, ),
+                           registration_tensors=((raw, ), ),
+                           segments=spans,
+                           layer_spans={
+                               name: (span, )
+                               for name, span in zip(LAYERS, spans)
+                           })
+    upstream_caches = KVCacheViews(views, memory, (BLOCK_SIZE, ))
     upstream_worker = make_worker("U", _groups(spec))
     hpu.UPSTREAM_REGISTER_KV_CACHES(upstream_worker, upstream_caches)
 

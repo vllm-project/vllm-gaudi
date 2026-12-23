@@ -37,6 +37,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
     KVCacheStage,
+    KVCacheTensor,
 )
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
@@ -55,6 +56,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.worker.utils import allocate_kv_cache
 
 
 def to_key(int_hash: int) -> OffloadKey:
@@ -157,7 +159,7 @@ class MockOffloadingSpec(OffloadingSpec):
 
         connector_worker.resolve_device_pointers = _tracking_resolve
 
-    def get_manager(self) -> OffloadingManager:
+    def get_manager(self, offloading_parent) -> OffloadingManager:
         return self.manager
 
     def get_worker(self, _: CanonicalKVCaches) -> OffloadingWorker:
@@ -225,10 +227,22 @@ class RequestRunner:
                     ))
             })
         ]
+        # Groups overlay one allocation, sized by the largest group.
+        block_stride = max(group.page_size_bytes for group in kv_cache_groups)
+        kv_cache_tensors = []
+        for group in kv_cache_groups:
+            (group_spec, ) = set(group.kv_cache_specs.values())
+            kv_cache_tensors.append(
+                KVCacheTensor(
+                    size=block_stride * num_gpu_blocks,
+                    layers=list(group.layer_names),
+                    layer_stride=group_spec.page_size_bytes * num_gpu_blocks,
+                    block_stride=group_spec.page_size_bytes,
+                ))
         # The connector reads the planned pipeline stages: model this config as the only stage.
         kv_cache_config = KVCacheConfig(
             num_blocks=num_gpu_blocks,
-            kv_cache_tensors=[],
+            kv_cache_tensors=kv_cache_tensors,
             kv_cache_groups=kv_cache_groups,
             global_kv_cache_groups=tuple(kv_cache_groups),
             pipeline_stages=(KVCacheStage(
@@ -250,21 +264,13 @@ class RequestRunner:
 
         self.worker_connector = OffloadingConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
 
-        # Register worker kv_caches to enable OffloadingWorker creations. vLLM
-        # PR #51718 removed register_cross_layers_kv_cache; register_kv_caches
-        # (dict[layer_name -> tensor]) is now the sole entry point and coalesces
-        # layers internally. set_current_vllm_config enables get_kv_cache_layout().
-        kv_caches: dict[str, torch.Tensor] = {}
-        for group in kv_cache_config.kv_cache_groups:
-            for layer_name, spec in group.kv_cache_specs.items():
-                kv_caches[layer_name] = torch.empty(
-                    num_gpu_blocks,
-                    2,
-                    spec.block_size,
-                    spec.num_kv_heads,
-                    spec.head_size,
-                    dtype=spec.dtype,
-                )
+        # Register worker kv_caches to enable OffloadingWorker creations. Upstream
+        # register_kv_caches reads KVCacheViews.memory, so allocate the views as a worker does.
+        kv_caches = allocate_kv_cache(
+            kv_cache_config,
+            torch.device("cpu"),
+            vllm_config.cache_config.get_resolved_kv_cache_layout(),
+        )
         with set_current_vllm_config(vllm_config):
             self.worker_connector.register_kv_caches(kv_caches)
 
