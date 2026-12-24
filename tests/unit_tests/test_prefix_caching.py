@@ -1,3 +1,5 @@
+from array import array
+
 import pytest
 
 import vllm_gaudi.extension.environment as environment
@@ -63,7 +65,7 @@ def make_new_request(req_id, prompt_token_ids, num_computed_tokens=0):
         mm_features=[],
         sampling_params=SamplingParams(),
         pooling_params=None,
-        block_ids=[[0]],
+        packed_block_ids=(array('i', [0]), ),
         num_computed_tokens=num_computed_tokens,
         lora_request=None,
         prefill_token_ids=prompt_token_ids,

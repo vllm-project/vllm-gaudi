@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+from array import array
 import collections
 from collections.abc import Mapping
 import copy
@@ -7312,6 +7313,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                     (self._mamba_spec_decode and is_mamba_group(g)) else 0))
                      for g in self.kv_cache_config.kv_cache_groups] if self.num_mamba_like_layers > 0 else [[block_id] *
                                                                                                             num_blocks]
+        packed_block_ids = tuple(array('i', group) for group in block_ids)
         if self.is_pooling_model:
             model = cast(VllmModelForPooling, self.get_model())
             supported_tasks = self.get_supported_pooling_tasks()
@@ -7327,7 +7329,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 mm_features=[],
                 sampling_params=None,
                 pooling_params=pooling_param,
-                block_ids=block_ids,
+                packed_block_ids=packed_block_ids,
                 num_computed_tokens=num_computed_tokens,
                 lora_request=None,
                 prefill_token_ids=prompt_token_ids,
@@ -7341,7 +7343,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 mm_features=[],
                 sampling_params=sampling_params,
                 pooling_params=None,
-                block_ids=block_ids,
+                packed_block_ids=packed_block_ids,
                 num_computed_tokens=num_computed_tokens,
                 lora_request=None,
                 prefill_token_ids=prompt_token_ids,
