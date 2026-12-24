@@ -47,6 +47,8 @@ def test_resolve_family_settings():
     assert deepseek.blocklist_names == ("lm_head", r"mlp\.gate\b")
     assert deepseek.scale_format == "scalar"
     assert deepseek.engine_args["enable_expert_parallel"] is True
+    assert deepseek.engine_args["max_model_len"] == 2048
+    assert deepseek.engine_args["gpu_memory_utilization"] == 0.15
 
     granite = resolve_preset(ModelInfo(model_type="granitemoehybrid"), "granite-4.0-h-small")
     assert granite.engine_args["max_model_len"] == 2048
