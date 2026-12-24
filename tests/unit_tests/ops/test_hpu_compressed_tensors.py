@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+
 import pytest
 import torch
 import habana_frameworks.torch as htorch
@@ -559,6 +561,233 @@ def test_wna16_rebias_uint4b8_to_int4(device):
 
     rebias_uint4b8_to_int4_(packed)  # self-inverse
     torch.testing.assert_close(packed, original)
+
+
+@pytest.mark.parametrize(
+    "gemm, wscale, mode, expected",
+    [
+        (None, "0.00390625", None, None),  # FP8 path off: the graph compiler ignores the constant scale
+        ("0", "0.00390625", None, None),
+        ("1", None, None, "layer"),  # default: one w per layer, computed at load
+        ("1", None, "model", "model"),
+        ("1", None, "Off", None),  # per-expert weight scales in the graph
+        ("1", "0", None, None),  # w <= 0 turns the constant scale off in the graph compiler too
+        ("1", "0.00390625", "model", 2.0**-8),  # set by hand: wins over the mode
+        ("true", "0.25", None, 0.25),
+    ])
+def test_int4_moe_fp8_weight_scale_mode(monkeypatch, gemm, wscale, mode, expected):
+    """The load reads the W4A8 flags the way the graph compiler does, and picks how w is chosen."""
+    monkeypatch.setattr(hpu_ext_ops, "_AUTO_WSCALE_EXPORTED", None)
+    for name, value in (("PT_HPU_MOE_INT4_FP8_GEMM", gemm), ("PT_HPU_MOE_INT4_FP8_WSCALE", wscale),
+                        ("VLLM_HPU_INT4_FP8_WSCALE_MODE", mode)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    assert hpu_ext_ops.int4_moe_fp8_weight_scale_mode() == expected
+
+
+@pytest.mark.parametrize("wscale, mode, match", [("0.003", None, "power of two"), (None, "per_expert", "expected")])
+def test_int4_moe_fp8_weight_scale_mode_rejects(monkeypatch, wscale, mode, match):
+    """Only a power of two divides the bf16 group scales exactly; unknown modes are refused."""
+    monkeypatch.setattr(hpu_ext_ops, "_AUTO_WSCALE_EXPORTED", None)
+    monkeypatch.setenv("PT_HPU_MOE_INT4_FP8_GEMM", "1")
+    for name, value in (("PT_HPU_MOE_INT4_FP8_WSCALE", wscale), ("VLLM_HPU_INT4_FP8_WSCALE_MODE", mode)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=match):
+        hpu_ext_ops.int4_moe_fp8_weight_scale_mode()
+
+
+def test_int4_moe_fp8_weight_scale_mode_ignores_own_export(monkeypatch):
+    """The w vllm-gaudi exported for the graph compiler is not mistaken for a hand-set value."""
+    monkeypatch.setenv("PT_HPU_MOE_INT4_FP8_GEMM", "1")
+    monkeypatch.setenv("PT_HPU_MOE_INT4_FP8_WSCALE", repr(2.0**-9))
+    monkeypatch.delenv("VLLM_HPU_INT4_FP8_WSCALE_MODE", raising=False)
+    monkeypatch.setattr(hpu_ext_ops, "_AUTO_WSCALE_EXPORTED", 2.0**-9)
+    assert hpu_ext_ops.int4_moe_fp8_weight_scale_mode() == "layer"
+
+
+@pytest.mark.parametrize(
+    "amax, expected",
+    [
+        (0.0884, 2.0**-9),  # 8 * 0.0884 / 448 = 0.00158 -> 2^-9
+        (448 / 8 * 2.0**-9, 2.0**-9),  # exactly at the limit: the largest value is 448
+        (448 / 8 * 2.0**-9 * 1.001, 2.0**-8),
+        (0.003, 2.0**-14),
+    ])
+def test_int4_moe_fp8_weight_scale_for(amax, expected):
+    """w is the smallest power of two that keeps 8 * amax / w within FP8."""
+    w = hpu_ext_ops.int4_moe_fp8_weight_scale_for(amax)
+    assert w == expected
+    assert 8 * amax / w <= 448 < 8 * amax / (w / 2)
+
+
+@pytest.mark.parametrize("amax", [0.0, float("inf"), float("nan")])
+def test_int4_moe_fp8_weight_scale_for_rejects(amax):
+    with pytest.raises(ValueError, match="finite positive"):
+        hpu_ext_ops.int4_moe_fp8_weight_scale_for(amax)
+
+
+def test_int4_moe_check_fp8_weight_scale():
+    """A w under which the largest dequantized weight exceeds 448 is refused, with the safe value in the message."""
+    hpu_ext_ops.int4_moe_check_fp8_weight_scale(0.0884, 2.0**-8, "test")  # 181 of 448
+    with pytest.raises(ValueError, match=r"saturates FP8.*smallest safe power of two is 0\.00195312"):
+        hpu_ext_ops.int4_moe_check_fp8_weight_scale(0.0884, 2.0**-10, "test")  # 724
+
+
+def _int4_fp8_moe_layer(monkeypatch, hw="gaudi3"):
+    """A WNA16 MoE layer with reference weights, before process_weights_after_loading."""
+    if not int4_moe_native_available():
+        pytest.skip("this Habana PyTorch bridge has no mixture_of_experts.int4_fused_weights")
+    monkeypatch.setattr(hpu_ct, "get_config", lambda: SimpleNamespace(wna16_native_int4_moe=True, hw=hw))
+    monkeypatch.setattr(hpu_ext_ops, "_AUTO_WSCALE_EXPORTED", None)
+    monkeypatch.setenv("PT_HPU_MOE_INT4_FP8_GEMM", "1")
+    monkeypatch.delenv("PT_HPU_MOE_INT4_FP8_WSCALE", raising=False)  # restored after the test, also if exported
+    oot_op = create_fused_moe(_wna16_moe_quant_config(actorder='weight')).to("hpu")
+    experts = oot_op.routed_experts
+    _load_moe_wna16_reference_weights(experts)
+    # process transposes the scales to [E, groups, out]
+    w13 = experts.w13_weight_scale.data.transpose(1, 2).clone()
+    w2 = experts.w2_weight_scale.data.transpose(1, 2).clone()
+    amax = max(w13.abs().max().item(), w2.abs().max().item())
+    return oot_op, experts, w13, w2, amax
+
+
+@pytest.mark.parametrize("hw", ["gaudi3", "gaudi2"])
+def test_compressed_tensors_wna16_moe_method_native_int4_fp8_weight_scale(default_vllm_config: None, dist_init,
+                                                                          monkeypatch, hw):
+    """With the W4A8 constant weight scale set, the load divides the group scales by it, and only on Gaudi3."""
+    if not int4_moe_native_available():
+        pytest.skip("this Habana PyTorch bridge has no mixture_of_experts.int4_fused_weights")
+    monkeypatch.setattr(hpu_ct, "get_config", lambda: SimpleNamespace(wna16_native_int4_moe=True, hw=hw))
+    monkeypatch.setenv("PT_HPU_MOE_INT4_FP8_GEMM", "1")
+    monkeypatch.setenv("PT_HPU_MOE_INT4_FP8_WSCALE", "0.00390625")
+
+    oot_op = create_fused_moe(_wna16_moe_quant_config(actorder='weight')).to("hpu")
+    experts = oot_op.routed_experts
+    _load_moe_wna16_reference_weights(experts)
+    # process transposes the scales to [E, groups, out]; the division by 2^-8 is exact in bf16.
+    expected_w13 = experts.w13_weight_scale.data.transpose(1, 2) * 256
+    expected_w2 = experts.w2_weight_scale.data.transpose(1, 2) * 256
+    if hw != "gaudi3":
+        with pytest.raises(RuntimeError, match="Gaudi3 only"):
+            experts.quant_method.process_weights_after_loading(experts)
+        return
+    experts.quant_method.process_weights_after_loading(experts)
+
+    assert experts.moe_op.native_int4
+    assert experts.moe_op.fp8_weight_scale == 2.0**-8
+    torch.testing.assert_close(experts.w13_weight_scale.data, expected_w13, atol=0, rtol=0)
+    torch.testing.assert_close(experts.w2_weight_scale.data, expected_w2, atol=0, rtol=0)
+    # The per-expert views the op passes to the kernel see the divided scales too.
+    torch.testing.assert_close(experts.moe_op.w13_list[0].weight_scale, expected_w13[0], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("per_call", [True, False])
+def test_compressed_tensors_wna16_moe_method_native_int4_fp8_weight_scale_layer(default_vllm_config: None, dist_init,
+                                                                                monkeypatch, per_call):
+    """Layer mode: w from this layer's scales, passed per call; without bridge support, one w for the model."""
+    oot_op, experts, w13, w2, amax = _int4_fp8_moe_layer(monkeypatch)
+    monkeypatch.delenv("VLLM_HPU_INT4_FP8_WSCALE_MODE", raising=False)
+    monkeypatch.setattr(hpu_ct, "int4_moe_supports_fp8_weight_scale", lambda: per_call)
+    monkeypatch.setattr(hpu_ext_ops, "int4_moe_supports_fp8_weight_scale", lambda: per_call)
+    w = hpu_ext_ops.int4_moe_fp8_weight_scale_for(amax)
+    experts.quant_method.process_weights_after_loading(experts)
+    if per_call:
+        assert experts.moe_op._int4_fp8_pending is None
+    else:
+        # Undivided until the model is loaded, then the same result through the model-wide path.
+        assert experts.moe_op._int4_fp8_pending is not None and experts.moe_op.fp8_weight_scale == 0.0
+        torch.testing.assert_close(experts.w13_weight_scale.data, w13, atol=0, rtol=0)
+        assert hpu_ext_ops.finalize_int4_moe_fp8_weight_scale(oot_op) == w
+        assert os.environ["PT_HPU_MOE_INT4_FP8_WSCALE"] == repr(w)
+    assert experts.moe_op.fp8_weight_scale == w
+    torch.testing.assert_close(experts.w13_weight_scale.data, w13 / w, atol=0, rtol=0)  # exact: w = 2^k
+    torch.testing.assert_close(experts.w2_weight_scale.data, w2 / w, atol=0, rtol=0)
+    torch.testing.assert_close(experts.moe_op.w13_list[0].weight_scale, (w13 / w)[0], atol=0, rtol=0)
+
+
+def test_compressed_tensors_wna16_moe_method_native_int4_fp8_weight_scale_auto_refusal(
+        default_vllm_config: None, dist_init, monkeypatch):
+    """A computed w skips layers the FP8 path cannot run (scales untouched); only a hand-set w is refused."""
+    oot_op, experts, w13, _, _ = _int4_fp8_moe_layer(monkeypatch, hw="gaudi2")
+    monkeypatch.delenv("VLLM_HPU_INT4_FP8_WSCALE_MODE", raising=False)
+    experts.quant_method.process_weights_after_loading(experts)
+    assert experts.moe_op.fp8_weight_scale == 0.0 and experts.moe_op._int4_fp8_pending is None
+    torch.testing.assert_close(experts.w13_weight_scale.data, w13, atol=0, rtol=0)
+
+
+def _pending_wna16_op(amax, monkeypatch):
+    op = hpu_ext_ops.VllmMixtureOfExpertsOpWNA16(2, 0, 1, native_int4=True)
+    monkeypatch.setattr(op, "_cache_weight_lists", lambda: None)
+    w13 = torch.full((2, 4, 8), amax / 2, dtype=torch.bfloat16)
+    w13[0, 0, 0] = amax
+    w2 = torch.full((2, 4, 8), amax / 4, dtype=torch.bfloat16)
+    op._int4_fp8_pending = (amax, w13, w2)
+    return op, (w13, w13.clone()), (w2, w2.clone())
+
+
+@pytest.mark.parametrize("per_call", [True, False])
+def test_finalize_int4_moe_fp8_weight_scale_model(monkeypatch, per_call):
+    """Model mode: one w from the largest scale of all pending layers, every layer divided by it."""
+    monkeypatch.setattr(hpu_ext_ops, "_AUTO_WSCALE_EXPORTED", None)
+    monkeypatch.delenv("PT_HPU_MOE_INT4_FP8_WSCALE", raising=False)
+    monkeypatch.setattr(hpu_ext_ops, "int4_moe_supports_fp8_weight_scale", lambda: per_call)
+    (a, a13, a2), (b, b13, b2) = _pending_wna16_op(0.0884, monkeypatch), _pending_wna16_op(0.0039, monkeypatch)
+    model = torch.nn.ModuleList([a, b])
+    w = hpu_ext_ops.finalize_int4_moe_fp8_weight_scale(model)
+    assert w == 2.0**-9  # set by the larger layer
+    for op, s13, s2 in ((a, a13, a2), (b, b13, b2)):
+        assert op.fp8_weight_scale == w and op._int4_fp8_pending is None
+        for divided, before in (s13, s2):
+            torch.testing.assert_close(divided, before / w, atol=0, rtol=0)  # in place, exact
+    assert ("PT_HPU_MOE_INT4_FP8_WSCALE" in os.environ) != per_call
+    assert hpu_ext_ops.finalize_int4_moe_fp8_weight_scale(model) is None  # nothing pending any more
+
+
+def test_finalize_int4_moe_fp8_weight_scale_shares_exported(monkeypatch):
+    """Without per-call support, a later model (a drafter) shares the exported w, and raises it when it needs more."""
+    monkeypatch.setattr(hpu_ext_ops, "_AUTO_WSCALE_EXPORTED", None)
+    monkeypatch.setattr(hpu_ext_ops, "_AUTO_WSCALE_EXPORTED_OPS", [])
+    monkeypatch.setattr(hpu_ext_ops, "int4_moe_supports_fp8_weight_scale", lambda: False)
+    monkeypatch.delenv("PT_HPU_MOE_INT4_FP8_WSCALE", raising=False)
+    main, (m13, m13_0), _ = _pending_wna16_op(0.03, monkeypatch)  # 2^-10
+    assert hpu_ext_ops.finalize_int4_moe_fp8_weight_scale(torch.nn.ModuleList([main])) == 2.0**-10
+    small, _, _ = _pending_wna16_op(0.0039, monkeypatch)  # fits under 2^-10: reuses it
+    assert hpu_ext_ops.finalize_int4_moe_fp8_weight_scale(torch.nn.ModuleList([small])) == 2.0**-10
+    big, (b13, b13_0), _ = _pending_wna16_op(0.0586, monkeypatch)  # needs 2^-9: raises it for everyone
+    assert hpu_ext_ops.finalize_int4_moe_fp8_weight_scale(torch.nn.ModuleList([big])) == 2.0**-9
+    assert os.environ["PT_HPU_MOE_INT4_FP8_WSCALE"] == repr(2.0**-9)
+    for op in (main, small, big):
+        assert op.fp8_weight_scale == 2.0**-9
+    torch.testing.assert_close(m13, m13_0 / 2.0**-9, atol=0, rtol=0)  # rescaled exactly, as if divided by 2^-9
+    torch.testing.assert_close(b13, b13_0 / 2.0**-9, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("w, per_call, expected", [(2.0**-9, True, 2.0**-9), (2.0**-9, False, None), (0.0, True, None)])
+def test_wna16_native_int4_passes_fp8_weight_scale(monkeypatch, w, per_call, expected):
+    """The kernel gets fp8_weight_scale only when one is set and the bridge takes it."""
+    seen = {}
+
+    def fake_int4_fused_weights(**kwargs):
+        seen.update(kwargs)
+        return kwargs["hidden_states"]
+
+    monkeypatch.setattr(torch.ops.hpu, "mixture_of_experts",
+                        SimpleNamespace(int4_fused_weights=fake_int4_fused_weights))
+    monkeypatch.setattr(hpu_ext_ops, "int4_moe_supports_fp8_weight_scale", lambda: per_call)
+    op = hpu_ext_ops.VllmMixtureOfExpertsOpWNA16(2, 0, 1, native_int4=True)
+    op.fp8_weight_scale = w
+    op._cached_int4 = ((torch.zeros(1), ) * 2, ) * 4
+    op._forward_native_int4(torch.zeros(4, 8), torch.zeros(4, 1, dtype=torch.int64), torch.ones(4, 1), False, "relu2")
+    assert seen.get("fp8_weight_scale") == expected
+    op._int4_fp8_pending = (0.1, None, None)
+    with pytest.raises(RuntimeError, match="finalize_int4_moe_fp8_weight_scale"):
+        op._forward_native_int4(torch.zeros(4, 8), torch.zeros(4, 1, dtype=torch.int64), torch.ones(4, 1), False,
+                                "relu2")
 
 
 def test_int4_moe_schema_miss_is_not_cached(monkeypatch):
