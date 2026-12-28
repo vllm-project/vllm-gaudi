@@ -80,11 +80,12 @@ def _make_runner_stub(rows: dict[str, list[int]], num_computed: list[int]):
         device=torch.device("hpu"),
         _mamba_num_accepted={},
         _mamba_state_col={},
+        _mamba_prefill_checkpoints=None,
         _compact_gdn_group_ids=set(),
         _mamba_spec_group_ids=frozenset({1}),
         _MAMBA_PAD_BLOCK_ID=PAD_BLOCK_ID)
     for name in ("prepare_mamba_state_idxs", "_mamba_spec_window_cols", "_prepare_mamba_spec_decode_idxs",
-                 "_copy_mamba_spec_boundary_states", "_drop_stale_mamba_blocks"):
+                 "_copy_mamba_spec_boundary_states", "_drop_stale_mamba_blocks", "_redirect_mamba_prefill_checkpoint"):
         setattr(runner, name, types.MethodType(getattr(HPUModelRunner, name), runner))
     return runner
 
@@ -137,6 +138,34 @@ def test_prefill_skips_stale_columns():
     blocks = torch.tensor([5, 6, 6], dtype=torch.int32)
     runner._drop_stale_mamba_blocks(blocks, 1, 0, 1)
     assert blocks.tolist() == [5, PAD_BLOCK_ID, 6]
+
+
+def test_prefill_checkpoint_is_written_to_the_reserved_block():
+    """The scheduler saves the state at a prompt's last block boundary in a block outside the block table."""
+    runner = _make_runner_stub({"a": [0, 0, 5, 6], "b": [0, 7, 8]}, num_computed=[16, 0])
+    runner._mamba_prefill_checkpoints = {1: {"a": (16, 42)}}
+
+    # Tokens 16-39 of "a" cross the boundary at token 32, 16 tokens into the chunk.
+    blocks = torch.tensor([0, 5], dtype=torch.int32)
+    runner._redirect_mamba_prefill_checkpoint(blocks, 1, "a", 16, 1)
+    assert blocks.tolist() == [42, 5]
+
+    # Another group, another request, a step without checkpoints: nothing moves.
+    for group_idx, req_id in ((0, "a"), (1, "b"), (1, "a")):
+        if (group_idx, req_id) == (1, "a"):
+            runner._mamba_prefill_checkpoints = None
+        blocks = torch.tensor([0, 5], dtype=torch.int32)
+        runner._redirect_mamba_prefill_checkpoint(blocks, group_idx, req_id, 16, 1)
+        assert blocks.tolist() == [0, 5]
+
+
+@pytest.mark.parametrize("offset", [10, 32])
+def test_prefill_checkpoint_the_chunk_cannot_write_is_an_error(offset):
+    """Off the block grid or past the chunk's last boundary: the block would stay unwritten but count as cached."""
+    runner = _make_runner_stub({"a": [0, 0, 5, 6]}, num_computed=[16])
+    runner._mamba_prefill_checkpoints = {1: {"a": (offset, 42)}}
+    with pytest.raises(AssertionError, match="cannot save the mamba state"):
+        runner._redirect_mamba_prefill_checkpoint(torch.tensor([0, 5], dtype=torch.int32), 1, "a", 16, 1)
 
 
 class _FakeMixer:

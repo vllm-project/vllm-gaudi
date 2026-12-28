@@ -1936,6 +1936,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self._PAD_SLOT_ID = -1
         self._PAD_BLOCK_ID = -1
         self._MAMBA_PAD_BLOCK_ID = -1
+        # This step's mamba states to save for the prefix cache: group -> {request id: (offset in the chunk, block id)}.
+        self._mamba_prefill_checkpoints: dict[int, dict[str, tuple[int, int]]] | None = None
         self._dummy_num_blocks = 0
         self._num_attn_blocks = 0
 
@@ -2350,6 +2352,29 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         for k in range(blocks.numel() - 1):
             if bool((row[first_col + k + 1:] == blocks[k]).any()):
                 blocks[k] = self._MAMBA_PAD_BLOCK_ID
+
+    def _redirect_mamba_prefill_checkpoint(self, blocks: torch.Tensor, group_idx: int, req_id: str, context_len: int,
+                                           first_col: int) -> None:
+        """Write the state a prefill chunk saves for the prefix cache to the block the scheduler reserved for it.
+
+        blocks are the ids that the chunk writes the states at its block
+        boundaries to, starting at block table column first_col, the last one
+        its final state. The scheduler keeps the reserved block outside the
+        request's block table and already registered it in the prefix cache.
+        Left unwritten, a later hit would resume from whatever state the block
+        held before.
+        """
+        checkpoint = (self._mamba_prefill_checkpoints or {}).get(group_idx, {}).get(req_id)
+        if checkpoint is None:
+            return
+        offset, block_id = checkpoint
+        position = context_len + offset
+        mamba_block_size = self.cache_config.mamba_block_size
+        idx = position // mamba_block_size - 1 - first_col
+        # The chunk writes states at its block boundaries only.
+        assert position % mamba_block_size == 0 and 0 <= idx < blocks.numel() - 1, (
+            f"cannot save the mamba state at token {position} of request {req_id}: no block boundary inside its chunk")
+        blocks[idx] = block_id
 
     def _async_spec_shift_active(self, scheduler_output) -> bool:
         """Whether this step's token counts may be ahead of the verified tokens.
@@ -4255,6 +4280,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         blocks_caching_range = block_table_cpu_tensor[req_indices[0], first:last + 1].clone()
                         if self._mamba_spec_decode and is_mamba_group(self.kv_cache_config.kv_cache_groups[group_idx]):
                             self._drop_stale_mamba_blocks(blocks_caching_range, group_idx, req_indices[0], int(first))
+                        self._redirect_mamba_prefill_checkpoint(blocks_caching_range, group_idx, mamba_req_ids[0],
+                                                                context_lens[0], int(first))
                     n_blocks = blocks_caching_range.shape[0]
 
                     # Compute scheduled-chunk index for each block's last chunk;
@@ -5107,6 +5134,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             seq_num_prompt_tokens = self.input_batch.num_prompt_tokens[idx]
             num_scheduled_tokens.append(seq_num_scheduled_tokens)
             num_prompt_tokens.append(seq_num_prompt_tokens)
+        self._mamba_prefill_checkpoints = scheduler_output.mamba_prefill_checkpoints
         return (self._prepare_prefill_inputs(num_prefills, num_decodes, num_scheduled_tokens),
                 self._prepare_decode_inputs(num_decodes, num_scheduled_tokens, scheduler_output))
 
