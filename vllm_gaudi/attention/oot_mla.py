@@ -92,6 +92,9 @@ class HPUMLAAttention(MLAAttention):
         # always passes this as None; accept and ignore it to keep the HPU path
         # behaviourally identical to pre-#45964.
         del q_dcp_replicated
+        # vllm#71466 swapped the wrapper's `q.view(-1, heads, D)` for `q.unflatten(-1, (-1, D))`, which keeps
+        # HPU's [B, T] token layout and hands a 4D q to the decode `torch.bmm`. Restore the flat [tokens, N, D].
+        q = q.view(-1, *q.shape[-2:])
         # NOTE: vllm#49389 removed the deprecated runtime KV-scale calculation
         # path (the `calculate_kv_scales` attribute and the
         # `maybe_calc_kv_scales` custom op). Neither exists at the pinned vLLM
