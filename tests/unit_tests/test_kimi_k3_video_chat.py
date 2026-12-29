@@ -187,10 +187,11 @@ def render(tokenizer, monkeypatch):
 
     monkeypatch.setattr(k3_renderer.KimiK3Renderer, "_apply_chat_template",
                         k3_renderer.KimiK3Renderer._apply_chat_template)
-    monkeypatch.setattr(k3_renderer, "parse_chat_messages", _fake_parse)
-    monkeypatch.setattr(k3_renderer, "parse_chat_messages_async", _fake_parse_async)
     _patch_renderer_chat(k3_renderer)
     renderer = object.__new__(k3_renderer.KimiK3Renderer)
+    # The renderer parses through its own base-class methods; stand them in on the instance.
+    renderer._parse_chat_messages = _fake_parse
+    renderer._parse_chat_messages_async = _fake_parse_async
     renderer.tokenizer = tokenizer
     renderer.model_config = SimpleNamespace(hf_config=SimpleNamespace(image_placeholder=IMAGE_PH, model_type="kimi_k3"))
     renderer._thinking_efforts = k3_renderer._K3_THINKING_EFFORTS
