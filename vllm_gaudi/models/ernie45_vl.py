@@ -7,7 +7,12 @@ from vllm.model_executor.models.ernie45_vl import (
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
-from vllm.model_executor.models.ernie45_vl_moe import Ernie4_5_VLMoeDecoderLayer, Ernie4_5_VLMoeMoE
+from vllm.model_executor.models.ernie45_vl_moe import (
+    Ernie4_5_VLMoeDecoderLayer,
+    Ernie4_5_VLMoeMoE,
+    ModalityTokenIndices,
+)
+from vllm.model_executor.models.interfaces import MultiModalEmbeddings
 from vllm.config import VllmConfig
 from einops import rearrange
 import types
@@ -34,26 +39,58 @@ class HpuErnie4_5_VLMoeForConditionalGeneration(Ernie4_5_VLMoeForConditionalGene
             if isinstance(decode_layer, Ernie4_5_VLMoeDecoderLayer) and isinstance(decode_layer.mlp, Ernie4_5_VLMoeMoE):
                 decode_layer.mlp.forward = types.MethodType(ernie4_5_vlmoemoe_forward_hpu, decode_layer.mlp)
 
+    def embed_input_ids(
+        self,
+        input_ids: torch.Tensor,
+        multimodal_embeddings: MultiModalEmbeddings | None = None,
+        *,
+        is_multimodal: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        inputs_embeds = super().embed_input_ids(input_ids, multimodal_embeddings, is_multimodal=is_multimodal)
+        if self._is_patch is not None:
+            # Upstream routing reads a flat CPU bool mask; the HPU runner passes mrope models an index tensor.
+            self._is_patch = _patch_mask_cpu(self._is_patch, input_ids.numel())
+            self._mm_input_ids = input_ids.reshape(-1)
+        return inputs_embeds
+
+
+def _patch_mask_cpu(is_patch: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    """Return the patch tokens as a flat CPU bool mask.
+
+    Args:
+        is_patch: Bool mask or int index tensor of the patch tokens.
+        num_tokens: Number of tokens in the flattened input.
+
+    Returns:
+        Bool tensor of shape ``[num_tokens]`` on the CPU.
+    """
+    if is_patch.dtype == torch.bool:
+        return is_patch.reshape(-1).cpu()
+    mask = torch.zeros(num_tokens, dtype=torch.bool)
+    mask[is_patch.cpu()] = True
+    return mask
+
 
 def ernie4_5_vlmoemoe_forward_hpu(
     self,
     hidden_states: torch.Tensor,
-    token_indices: tuple[torch.Tensor, torch.Tensor] | None,
+    token_indices: ModalityTokenIndices | None,
     **kwargs: object,
 ) -> torch.Tensor:
     orig_shape = hidden_states.shape
     hidden_dim = hidden_states.shape[-1]
     hidden_states = hidden_states.view(-1, hidden_dim)
 
-    if token_indices is not None and token_indices[0].numel() == 0:
+    if token_indices is not None and token_indices.text.numel() == 0:
         # only vision modal input
         router_logits, _ = self.vision_experts_gate(hidden_states.to(dtype=torch.float32))
         final_hidden_states = self.vision_experts(hidden_states=hidden_states, router_logits=router_logits)
     elif token_indices is not None:
         # Mixed input: run both expert sets on every token and blend by mask, keeping shapes static on HPU.
-        _, vision_indices = token_indices
+        # Patches go to the vision experts; of the boundary tokens, only the image/video delimiters do.
         visual_token_mask = torch.zeros((hidden_states.shape[0], 1), dtype=torch.bool, device=hidden_states.device)
-        visual_token_mask.index_fill_(0, vision_indices, True)
+        visual_token_mask.index_fill_(0, token_indices.vision[:token_indices.num_patches], True)
+        visual_token_mask.index_copy_(0, token_indices.boundary, token_indices.boundary_is_vision)
         text_token_mask = ~visual_token_mask
         text_router_logits, _ = self.text_experts_gate(hidden_states.to(dtype=torch.float32))
         text_experts_output = self.text_experts(hidden_states=hidden_states, router_logits=text_router_logits)

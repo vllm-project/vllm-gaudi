@@ -14,7 +14,7 @@ def _stub_prefix_hits(num_hits: int):
     Records the hits in the probe as the real walk does.
     """
 
-    def lookup(keys, req_context, *_, probe):
+    def lookup(keys, req_context, *_, probe, results=None):
         keys = list(keys)
         probe.readable_keys.update(keys[:num_hits])
         probe.num_readable_prefix_chunks = num_hits
