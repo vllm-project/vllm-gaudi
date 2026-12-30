@@ -6974,7 +6974,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         # unpatched mlp.gate(hs) forward hits a bf16/fp8 shape
                         # mismatch. Detach the gate from the runner so INC
                         # patches only the block-level mlp.gate;
-                        # _sync_shared_moe_gates() clears experts.gate after.
+                        # _sync_shared_moe_gates() re-points experts.gate after.
                         elif (isinstance(experts, torch.nn.Module)
                               and experts._modules.get('gate', None) is block_gate):
                             del experts._modules['gate']
@@ -7015,19 +7015,22 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 if orig_mod is not None:
                     _sync_moe_kernel_flags(orig_mod)
 
-                # Re-point the runner at the post-INC block-level gate.
-                # _remove_duplicate_submodules() detached the gate from the
-                # runner so INC would patch it only under mlp; the reference
-                # kept there is the pre-INC module, whose weight was mutated
-                # in place to fp8. The runner still owns gate application
-                # (upstream removed the external-router path together with
-                # is_internal_router), and models pass router_logits as a
-                # placeholder equal to hidden_states, so leaving the runner
-                # without a gate sends hidden_states into expert selection.
+                # Re-point a runner that owns the gate at the post-INC
+                # block-level gate. _remove_duplicate_submodules() detached
+                # the gate from the runner so INC would patch it only under
+                # mlp; the reference kept there is the pre-INC module, whose
+                # weight was mutated in place to fp8. These models pass
+                # router_logits as a placeholder equal to hidden_states, so
+                # the runner must apply the gate.
+                # A runner without a gate must stay without one: the block
+                # applies the router itself (gpt-oss, GLM-4 MoE, Llama 4), and
+                # the gpt-oss router returns a bare tensor, which the runner
+                # cannot unpack.
                 # object.__setattr__ keeps the gate out of _modules so INC's
                 # module->parent map still sees mlp as the sole parent.
                 if isinstance(experts, MoERunner):
-                    object.__setattr__(experts, "gate", block_gate)
+                    if getattr(experts, "gate", None) is not None:
+                        object.__setattr__(experts, "gate", block_gate)
                 elif not isinstance(
                         getattr(type(experts), "is_internal_router", None),
                         property,
@@ -7036,7 +7039,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     # is_internal_router as a read-only @property.
                     experts.is_internal_router = False
                 runner = getattr(experts, "runner", None)
-                if runner is not None and hasattr(runner, "gate"):
+                if runner is not None and getattr(runner, "gate", None) is not None:
                     object.__setattr__(runner, "gate", block_gate)
 
                 if id(experts) in self._detached_moe_gates:
